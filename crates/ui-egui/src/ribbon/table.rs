@@ -110,6 +110,80 @@ pub(super) fn table_design(row: &mut RibbonRow<'_>, app: &mut WordApp) {
             .icon(IconId::new("borderPainter"))
             .arrangement(Arrangement::Stacked)
             .show(ui);
+        corner_radius_box(ui, app);
+    });
+}
+
+/// Table Design › Borders › Corner Radius: the caret table's four corner radii in a 2×2 grid, each
+/// field where its corner sits on the page (a right-to-left table's start corners on the right),
+/// with a link button between the columns. The fields show the radii asked for; a table too
+/// small for them draws them smaller, as `CornerRadius::effective` says. Linked, editing any
+/// corner sets all four; corners of different sizes show unlinked, and linking them makes them
+/// all the top start corner's size. Both run `table.cornerRadius`; the button also runs
+/// `ui.tableCornersLinked`.
+fn corner_radius_box(ui: &mut Ui, app: &mut WordApp) {
+    let story = app.session.sel.focus.story;
+    let Some((tp, _, _)) = app.session.sel.focus.path.cell() else { return };
+    let Some(t) = app.session.doc.table(story, &tp) else { return };
+    let r = t.props.corner_radius.unwrap_or_default().sanitized();
+    let rtl = t.props.bidi_visual;
+    // Physical top-left, top-right, bottom-right, bottom-left.
+    let [tl_v, tr_v, br_v, bl_v] = r.physical(rtl);
+    let same = [r.top_end, r.bottom_end, r.bottom_start].iter().all(|v| (v - r.top_start).abs() < 1e-3);
+    let linked = !app.ui.table_corners_unlinked && same;
+    let units = crate::options::lengths(app.session.units());
+    // (parameter, accessible name, value) per corner as it sits: top-left, top-right, bottom-left,
+    // bottom-right.
+    let (left_top, right_top, left_bottom, right_bottom) = if rtl {
+        (
+            ("topEnd", tl!("Top end corner radius")),
+            ("topStart", tl!("Top start corner radius")),
+            ("bottomEnd", tl!("Bottom end corner radius")),
+            ("bottomStart", tl!("Bottom start corner radius")),
+        )
+    } else {
+        (
+            ("topStart", tl!("Top start corner radius")),
+            ("topEnd", tl!("Top end corner radius")),
+            ("bottomStart", tl!("Bottom start corner radius")),
+            ("bottomEnd", tl!("Bottom end corner radius")),
+        )
+    };
+    let corners = [
+        (left_top.0, left_top.1, tl_v),
+        (right_top.0, right_top.1, tr_v),
+        (left_bottom.0, left_bottom.1, bl_v),
+        (right_bottom.0, right_bottom.1, br_v),
+    ];
+    let field = |ui: &mut Ui, app: &mut WordApp, (key, name, v): (&str, &str, f32)| {
+        let out = NumberField::length(name.to_string(), Bind::given(Some(f64::from(v))), units).range(0.0..=1584.0);
+        let out = out.fixed_decimals(2).size(ControlSize::Md).show(ui);
+        apply_edits(app, out.edit.events, |app, v| {
+            if let Some(v) = v {
+                let key = if linked { "radius" } else { key };
+                let _ = app.run("table.cornerRadius", json!({ key: v }));
+            }
+        });
+    };
+    // Centred across: the caption and the link button sit halfway down, beside and between the
+    // two rows of corners (a third row doesn't fit the ribbon).
+    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        Text::new(tl!("Corner\nRadius:")).role(TypeRole::Caption).show(ui);
+        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+            field(ui, app, corners[0]);
+            field(ui, app, corners[2]);
+        });
+        let link = ToggleButton::new(tl!("Link corner radii").to_string(), Bind::given(linked)).icon(IconId::new("link")).icon_only();
+        if link.show(ui).response.clicked() {
+            let _ = app.run("ui.tableCornersLinked", json!({ "value": !linked }));
+            if !linked && !same {
+                let _ = app.run("table.cornerRadius", json!({ "radius": r.top_start }));
+            }
+        }
+        Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+            field(ui, app, corners[1]);
+            field(ui, app, corners[3]);
+        });
     });
 }
 

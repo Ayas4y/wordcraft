@@ -94,8 +94,59 @@ pub fn save(ext: &str, doc: &Document, opts: &crate::io::ExportOptions) -> Optio
             let doc = out.as_ref().unwrap_or(doc);
             Some(crate::strict::export_pdf(doc, opts))
         }
+        "html" | "htm" | "xhtml" => {
+            let doc = with_drawn_table_radii(doc);
+            wordcraft_formats::export_with(ext, &doc, &wordcraft_formats::ExportOptions { comments: opts.markup && opts.comments })
+        }
         other => wordcraft_formats::export_with(other, doc, &wordcraft_formats::ExportOptions { comments: opts.markup && opts.comments }),
     }
+}
+
+/// `doc` with each rounded body table's corner radii replaced by the radii it is drawn with:
+/// the request limited by the laid-out table's width and end rows. HTML is laid out by the
+/// browser, which doesn't know those limits, so it is given the radii WordCraft draws.
+pub(crate) fn with_drawn_table_radii(doc: &Document) -> std::borrow::Cow<'_, Document> {
+    fn has_radius(blocks: &wordcraft_doc::Blocks) -> bool {
+        blocks.iter().any(|b| match b.as_ref() {
+            wordcraft_doc::Block::Table(t) => {
+                t.props.corner_radius.is_some_and(|r| !r.is_zero()) || t.rows.iter().flat_map(|r| &r.cells).any(|c| has_radius(&c.blocks))
+            }
+            _ => false,
+        })
+    }
+    fn apply(
+        blocks: &mut wordcraft_doc::Blocks,
+        path: &mut Vec<u32>,
+        drawn: &std::collections::HashMap<(wordcraft_doc::StoryRef, Vec<u32>), [f32; 4]>,
+    ) {
+        for (bi, b) in blocks.iter_mut().enumerate() {
+            if !matches!(b.as_ref(), wordcraft_doc::Block::Table(_)) {
+                continue;
+            }
+            let wordcraft_doc::Block::Table(t) = std::sync::Arc::make_mut(b) else { continue };
+            path.push(bi as u32);
+            if t.props.corner_radius.is_some_and(|r| !r.is_zero())
+                && let Some(&radii) = drawn.get(&(wordcraft_doc::StoryRef::Body, path.clone()))
+            {
+                t.props.corner_radius = Some(wordcraft_doc::props::CornerRadius::from_physical(radii, t.props.bidi_visual));
+            }
+            for (ri, row) in t.rows.iter_mut().enumerate() {
+                for (ci, cell) in row.cells.iter_mut().enumerate() {
+                    path.extend([ri as u32, ci as u32]);
+                    apply(&mut cell.blocks, path, drawn);
+                    path.truncate(path.len() - 2);
+                }
+            }
+            path.pop();
+        }
+    }
+    if !has_radius(&doc.body) {
+        return std::borrow::Cow::Borrowed(doc);
+    }
+    let lay = wordcraft_layout::layout(doc, &mut wordcraft_layout::LayoutCache::new(), &wordcraft_layout::LayoutOptions::default());
+    let mut out = doc.clone();
+    apply(&mut out.body, &mut Vec::new(), &lay.table_radii);
+    std::borrow::Cow::Owned(out)
 }
 
 /// A UTC date and time (a `Z` or an offset) as Word writes `w:date`: the wall-clock time in the
@@ -149,6 +200,26 @@ pub(crate) mod tests {
     /// New York in 2026: daylight saving time from 8 March 07:00 UTC to 1 November 06:00 UTC.
     pub(crate) fn new_york(t: u64) -> i64 {
         if (1_772_953_200..1_793_512_800).contains(&t) { -4 * 3600 } else { -5 * 3600 }
+    }
+
+    /// HTML gets the corner radius WordCraft draws, not a request too large for the table.
+    #[test]
+    fn html_exports_the_drawn_table_corner_radius() {
+        use wordcraft_doc::props::CornerRadius;
+        use wordcraft_doc::{Block, Table};
+        let mut doc = Document::from_text("");
+        let mut t = Table::new(2, 2, 240.0);
+        t.props.corner_radius = Some(CornerRadius::uniform(100.0));
+        doc.body = vec![Block::Table(t).into()];
+
+        let lay = wordcraft_layout::layout(&doc, &mut wordcraft_layout::LayoutCache::new(), &wordcraft_layout::LayoutOptions::default());
+        let drawn = lay.table_radii[&(wordcraft_doc::StoryRef::Body, vec![0])][0];
+        assert!(drawn > 0.0 && drawn < 100.0, "the short rows limit the radius: {drawn}");
+
+        let html = String::from_utf8(crate::io::save_bytes("t.html", &doc).expect("html")).expect("utf-8");
+        let css = html.split("border-radius:").nth(1).and_then(|r| r.split("pt").next()).expect("border-radius in pt");
+        let exported: f32 = css.parse().expect("a number");
+        assert!((exported - drawn).abs() < 0.01, "exported {exported}pt, drawn {drawn}pt");
     }
 
     /// Word dates `w:date` in local wall-clock time with a `Z`; the change keeps UTC (#6851).

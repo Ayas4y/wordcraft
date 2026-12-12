@@ -2269,3 +2269,153 @@ fn a_picture_too_large_to_decode_says_so_in_its_box() {
     assert!(grid.iter().flatten().any(|p| *p == Some(false)), "a damaged picture keeps its grey placeholder");
     assert!(!grid.iter().flatten().any(|p| *p == Some(true)), "with no size message");
 }
+
+#[test]
+fn rounded_table_clips_corner_shading_and_draws_curved_border() {
+    use wordcraft_doc::props::{Border, BorderStyle, Borders, CornerRadius, HeightRule};
+    use wordcraft_doc::{Block, Table};
+
+    let shade = Rgb(0x20, 0x80, 0xE0);
+    let make = |radius: Option<CornerRadius>, borderless: bool| {
+        let mut d = Document::from_text("");
+        let mut t = Table::new(2, 2, 200.0);
+        t.props.style = None;
+        t.props.borders = Some(if borderless {
+            Borders::all(Border { style: BorderStyle::None, width: 0.0, color: None, space: 0.0 })
+        } else {
+            Borders::all(Border { style: BorderStyle::Single, width: 2.0, color: Some(Rgb(0x10, 0x10, 0x10)), space: 0.0 })
+        });
+        for row in &mut t.rows {
+            for c in &mut row.cells {
+                c.props.shading = Some(shade);
+            }
+        }
+        t.props.corner_radius = radius;
+        for r in 0..2 {
+            t.rows[r].props.height = Some(40.0);
+            t.rows[r].props.height_rule = HeightRule::AtLeast;
+        }
+        d.body = vec![Block::Table(t).into()];
+        d
+    };
+
+    let cell_rect = |l: &wordcraft_layout::DocLayout| {
+        l.pages[0]
+            .items
+            .iter()
+            .find_map(|it| match it {
+                wordcraft_layout::Placed::Cell { rect, row: 0, cell: 0, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("top-left cell")
+    };
+    let px = |img: &Rendered, x: f32, y: f32, scale: f32| -> [u8; 3] {
+        let ix = (x * scale).round() as u32;
+        let iy = (y * scale).round() as u32;
+        let o = ((iy * img.width + ix) * 4) as usize;
+        [img.pixels[o], img.pixels[o + 1], img.pixels[o + 2]]
+    };
+
+    let scale = 2.0;
+    // Square borderless shaded table: the very corner pixel IS shaded.
+    let sq_doc = make(None, true);
+    let sq_l = wordcraft_layout::layout(&sq_doc, &mut wordcraft_layout::LayoutCache::new(), &Default::default());
+    let sq_c0 = cell_rect(&sq_l);
+    let sq_img = render_page(&sq_doc, &sq_l.pages[0], scale, &RenderOptions::default());
+    assert_eq!(px(&sq_img, sq_c0.x + 1.0, sq_c0.y + 1.0, scale), [shade.0, shade.1, shade.2], "square corner is shaded");
+
+    // Rounded borderless shaded table: the very corner pixel is unshaded paper, the cell centre IS shaded.
+    let rnd_doc = make(Some(CornerRadius::uniform(16.0)), true);
+    let rnd_l = wordcraft_layout::layout(&rnd_doc, &mut wordcraft_layout::LayoutCache::new(), &Default::default());
+    let rnd_c0 = cell_rect(&rnd_l);
+    let rnd_img = render_page(&rnd_doc, &rnd_l.pages[0], scale, &RenderOptions::default());
+    assert_eq!(px(&rnd_img, rnd_c0.x + 1.0, rnd_c0.y + 1.0, scale), [255, 255, 255], "rounded outer corner is clipped to paper");
+    assert_eq!(
+        px(&rnd_img, rnd_c0.x + rnd_c0.w * 0.5, rnd_c0.y + rnd_c0.h * 0.5, scale),
+        [shade.0, shade.1, shade.2],
+        "corner cell centre remains shaded"
+    );
+    assert_eq!(
+        background_at(&rnd_doc, &rnd_l.pages[0], &RenderOptions::default(), rnd_c0.x + 1.0, rnd_c0.y + 1.0),
+        Rgb(255, 255, 255),
+        "background_at outside rounded corner returns paper"
+    );
+    assert_eq!(
+        background_at(&rnd_doc, &rnd_l.pages[0], &RenderOptions::default(), rnd_c0.x + rnd_c0.w * 0.5, rnd_c0.y + rnd_c0.h * 0.5),
+        shade,
+        "background_at inside rounded cell returns shading"
+    );
+
+    // Rounded bordered table: corner pixel outside the arc stays paper while arc midpoint has border ink.
+    let b_doc = make(Some(CornerRadius::uniform(16.0)), false);
+    let b_l = wordcraft_layout::layout(&b_doc, &mut wordcraft_layout::LayoutCache::new(), &Default::default());
+    let b_c0 = cell_rect(&b_l);
+    let b_img = render_page(&b_doc, &b_l.pages[0], scale, &RenderOptions::default());
+    assert_eq!(px(&b_img, b_c0.x + 1.0, b_c0.y + 1.0, scale), [255, 255, 255], "sharp corner outside border arc stays paper");
+    // Arc at 45 degrees from top-left corner: (x0 + r*(1 - cos 45), y0 + r*(1 - sin 45)).
+    let d45 = 16.0 * (1.0 - std::f32::consts::FRAC_1_SQRT_2);
+    let arc_px = px(&b_img, b_c0.x + d45, b_c0.y + d45, scale);
+    assert!(arc_px[0] < 80 && arc_px[1] < 80 && arc_px[2] < 80, "border stroke passes through rounded arc midpoint: {arc_px:?}");
+}
+
+#[test]
+fn split_rounded_table_renders_break_edges_square() {
+    use wordcraft_doc::props::{Border, BorderStyle, Borders, CornerRadius, HeightRule};
+    use wordcraft_doc::{Block, Table};
+
+    let shade = Rgb(0x40, 0x90, 0xD0);
+    let mut d = Document::from_text("");
+    d.last_section.page_h = 220.0;
+    d.last_section.margin_top = 36.0;
+    d.last_section.margin_bottom = 36.0;
+    let mut t = Table::new(8, 2, 200.0);
+    t.props.style = None;
+    t.props.borders = Some(Borders::all(Border { style: BorderStyle::None, width: 0.0, color: None, space: 0.0 }));
+    for row in &mut t.rows {
+        for c in &mut row.cells {
+            c.props.shading = Some(shade);
+        }
+    }
+    t.props.corner_radius = Some(CornerRadius::uniform(14.0));
+    for r in 0..8 {
+        t.rows[r].props.height = Some(36.0);
+        t.rows[r].props.height_rule = HeightRule::AtLeast;
+    }
+    d.body = vec![Block::Table(t).into()];
+    let l = wordcraft_layout::layout(&d, &mut wordcraft_layout::LayoutCache::new(), &Default::default());
+    assert!(l.pages.len() >= 2, "table must split across pages");
+
+    let px = |img: &Rendered, x: f32, y: f32, scale: f32| -> [u8; 3] {
+        let ix = (x * scale).round() as u32;
+        let iy = (y * scale).round() as u32;
+        let o = ((iy * img.width + ix) * 4) as usize;
+        [img.pixels[o], img.pixels[o + 1], img.pixels[o + 2]]
+    };
+    let table_box = |page: &wordcraft_layout::Page| {
+        let mut x0 = f32::INFINITY;
+        let mut y0 = f32::INFINITY;
+        let mut y1 = f32::NEG_INFINITY;
+        for it in &page.items {
+            if let wordcraft_layout::Placed::Cell { rect, .. } = it {
+                x0 = x0.min(rect.x);
+                y0 = y0.min(rect.y);
+                y1 = y1.max(rect.bottom());
+            }
+        }
+        (x0, y0, y1)
+    };
+    let scale = 2.0;
+
+    // First fragment: top-left is rounded (paper), bottom-left at the page break is square (shaded).
+    let (x0, y0, y1) = table_box(&l.pages[0]);
+    let img0 = render_page(&d, &l.pages[0], scale, &RenderOptions::default());
+    assert_eq!(px(&img0, x0 + 1.0, y0 + 1.0, scale), [255, 255, 255], "first page top-left rounded");
+    assert_eq!(px(&img0, x0 + 1.0, y1 - 1.0, scale), [shade.0, shade.1, shade.2], "first page break edge square");
+
+    // Last fragment: top-left at the page break is square (shaded), bottom-left is rounded (paper).
+    let last_pg = l.pages.last().expect("last page");
+    let (lx0, ly0, ly1) = table_box(last_pg);
+    let img_last = render_page(&d, last_pg, scale, &RenderOptions::default());
+    assert_eq!(px(&img_last, lx0 + 1.0, ly0 + 1.0, scale), [shade.0, shade.1, shade.2], "last page break edge square");
+    assert_eq!(px(&img_last, lx0 + 1.0, ly1 - 1.0, scale), [255, 255, 255], "last page bottom-left rounded");
+}

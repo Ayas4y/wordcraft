@@ -121,6 +121,91 @@ pub fn anchor_ooxml(a: VAlign) -> &'static str {
     }
 }
 
+/// Table corner radius: how far each of a table's four outer corners is rounded, in points.
+///
+/// Corners are named by reading direction (`top_start`, `top_end`, `bottom_end`, `bottom_start`),
+/// so a right-to-left table mirrors them horizontally.
+#[derive(Clone, Copy, Debug, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CornerRadius {
+    pub top_start: f32,
+    pub top_end: f32,
+    pub bottom_end: f32,
+    pub bottom_start: f32,
+}
+
+impl CornerRadius {
+    /// Square corners (all zero).
+    pub const ZERO: Self = Self { top_start: 0.0, top_end: 0.0, bottom_end: 0.0, bottom_start: 0.0 };
+
+    /// A uniform radius on all four corners, in points.
+    pub const fn uniform(radius: f32) -> Self {
+        Self { top_start: radius, top_end: radius, bottom_end: radius, bottom_start: radius }
+    }
+
+    /// Replace non-finite or negative values with zero.
+    pub fn sanitized(self) -> Self {
+        let clean = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        Self {
+            top_start: clean(self.top_start),
+            top_end: clean(self.top_end),
+            bottom_end: clean(self.bottom_end),
+            bottom_start: clean(self.bottom_start),
+        }
+    }
+
+    /// True when every corner is zero (or non-finite / negative).
+    pub fn is_zero(self) -> bool {
+        let s = self.sanitized();
+        s.top_start == 0.0 && s.top_end == 0.0 && s.bottom_end == 0.0 && s.bottom_start == 0.0
+    }
+
+    /// Physical corner radii `[top_left, top_right, bottom_right, bottom_left]` in points,
+    /// mirroring start and end horizontally for a right-to-left table. Non-finite or negative
+    /// values become zero.
+    pub fn physical(self, rtl: bool) -> [f32; 4] {
+        let s = self.sanitized();
+        if rtl { [s.top_end, s.top_start, s.bottom_start, s.bottom_end] } else { [s.top_start, s.top_end, s.bottom_end, s.bottom_start] }
+    }
+
+    /// The logical radii whose [`Self::physical`] radii for a table with direction `rtl` are
+    /// `[top_left, top_right, bottom_right, bottom_left]`.
+    pub fn from_physical([tl, tr, br, bl]: [f32; 4], rtl: bool) -> Self {
+        if rtl {
+            Self { top_start: tr, top_end: tl, bottom_end: bl, bottom_start: br }
+        } else {
+            Self { top_start: tl, top_end: tr, bottom_end: br, bottom_start: bl }
+        }
+    }
+
+    /// Effective physical corner radii `[top_left, top_right, bottom_right, bottom_left]` for a
+    /// table or fragment of size `(table_width, table_height)`.
+    ///
+    /// Non-finite or negative values become 0. If the two corners on any edge sum to more than
+    /// that edge's length, all four radii are scaled down by the same factor until every edge
+    /// fits (the CSS `border-radius` rule); rows don't limit them, since cells keep their text
+    /// clear of the corners.
+    pub fn effective(self, rtl: bool, table_width: f32, table_height: f32) -> [f32; 4] {
+        if !(table_width.is_finite() && table_height.is_finite() && table_width > 0.0 && table_height > 0.0) {
+            return [0.0; 4];
+        }
+        let mut r = self.physical(rtl);
+        let edges = [(r[0] + r[1], table_width), (r[3] + r[2], table_width), (r[0] + r[3], table_height), (r[1] + r[2], table_height)];
+        let mut scale = 1.0f32;
+        for (sum, edge) in edges {
+            if sum > edge && sum > 0.0 {
+                scale = scale.min(edge / sum);
+            }
+        }
+        if scale < 1.0 {
+            for v in &mut r {
+                *v *= scale;
+            }
+        }
+        r
+    }
+}
+
 /// Table-wide properties.
 #[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -164,6 +249,10 @@ pub struct TableProps {
     pub space_before: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub space_after: Option<f32>,
+    /// Table corner radius: how far each of the four outer corners is rounded, in points.
+    /// Absent or all-zero means square corners.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corner_radius: Option<CornerRadius>,
 }
 
 /// Where a floating table sits; the text after it wraps around it.

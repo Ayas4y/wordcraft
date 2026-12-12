@@ -68,6 +68,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) pin: Option<Pin>,
     pub(crate) footer_wraps: HashMap<(usize, u32, bool), Vec<WrapArea>>,
     pub(crate) header_tables: HashMap<(usize, u32, bool), Vec<Rect>>,
+    /// Rounded tables' drawn corner radii ([`crate::DocLayout::table_radii`]).
+    pub(crate) table_radii: HashMap<(wordcraft_doc::StoryRef, Vec<u32>), [f32; 4]>,
     /// Heights of text boxes that resize to fit their text, by story, width and page fields,
     /// worked out once per matching layout context ([`textbox::fitted_height`]).
     pub(crate) fitted: HashMap<(u32, u32, (u32, u32, u32, u32, u64, wordcraft_doc::section::NumFormat)), Option<f32>>,
@@ -611,6 +613,7 @@ mod tests {
             pin: None,
             footer_wraps: Default::default(),
             header_tables: Default::default(),
+            table_radii: Default::default(),
             fitted: Default::default(),
             floats_above: Default::default(),
             hf: Arc::new(HfLinks::new(doc.sections())),

@@ -180,15 +180,64 @@ pub(in crate::canvas) fn gridline_segments(page: &Page, all: bool, editing: Opti
     let key = |c: f32| (c * 4.0).round() as i64;
     let body = if all { page.items.as_slice() } else { &[] };
     let mut rules: std::collections::HashMap<(bool, i64), Vec<(f32, f32, f32)>> = std::collections::HashMap::new();
-    for it in body.iter().chain(&page.header).chain(&page.footer) {
-        let Placed::Rule { x0, y0, x1, y1, border } = it else { continue };
-        if !border.is_visible() {
-            continue;
-        }
-        let (horizontal, c0, c1, s0, s1) = if (y0 - y1).abs() <= ON_EDGE { (true, *y0, *y1, *x0, *x1) } else { (false, *x0, *x1, *y0, *y1) };
+    let mut record_seg = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        let (horizontal, c0, c1, s0, s1) = if (y0 - y1).abs() <= ON_EDGE { (true, y0, y1, x0, x1) } else { (false, x0, x1, y0, y1) };
         if (c0 - c1).abs() <= ON_EDGE && c0.is_finite() {
             rules.entry((horizontal, key(c0))).or_default().push((c0, s0.min(s1), s0.max(s1)));
         }
+    };
+    let mut collect_item = |it: &Placed| match it {
+        Placed::Rule { x0, y0, x1, y1, border } if border.is_visible() => record_seg(*x0, *y0, *x1, *y1),
+        Placed::RoundedClip { items, .. } => {
+            for inner in items {
+                if let Placed::Rule { x0, y0, x1, y1, border } = inner
+                    && border.is_visible()
+                {
+                    record_seg(*x0, *y0, *x1, *y1);
+                }
+            }
+        }
+        Placed::StrokePath { segs, .. } => {
+            let mut cur: Option<(f32, f32)> = None;
+            let mut start: Option<(f32, f32)> = None;
+            for seg in segs {
+                match *seg {
+                    wordcraft_doc::graphic::PathSeg::Move(x, y) => {
+                        cur = Some((x, y));
+                        start = Some((x, y));
+                    }
+                    wordcraft_doc::graphic::PathSeg::Line(x, y) => {
+                        if let Some((x0, y0)) = cur {
+                            record_seg(x0, y0, x, y);
+                        }
+                        cur = Some((x, y));
+                    }
+                    wordcraft_doc::graphic::PathSeg::Cubic(x1, y1, x2, y2, x, y) => {
+                        // A corner arc covers its corner's horizontal and vertical extents so
+                        // gridlines do not paint square corners over a rounded outer border.
+                        if let Some((x0, y0)) = cur {
+                            let (min_x, max_x) = (x0.min(x1).min(x2).min(x), x0.max(x1).max(x2).max(x));
+                            let (min_y, max_y) = (y0.min(y1).min(y2).min(y), y0.max(y1).max(y2).max(y));
+                            record_seg(min_x, min_y, max_x, min_y);
+                            record_seg(min_x, max_y, max_x, max_y);
+                            record_seg(min_x, min_y, min_x, max_y);
+                            record_seg(max_x, min_y, max_x, max_y);
+                        }
+                        cur = Some((x, y));
+                    }
+                    wordcraft_doc::graphic::PathSeg::Close => {
+                        if let (Some((x0, y0)), Some((x1, y1))) = (cur, start) {
+                            record_seg(x0, y0, x1, y1);
+                        }
+                        cur = start;
+                    }
+                }
+            }
+        }
+        _ => {}
+    };
+    for it in body.iter().chain(&page.header).chain(&page.footer) {
+        collect_item(it);
     }
     // The rules covering the line at `at`, sorted and merged into disjoint spans. Cells share their
     // edges, so each distinct line is sorted once (not once per cell edge) and every edge then

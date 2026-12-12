@@ -490,6 +490,16 @@ fn item_in(doc: &Document, it: &Placed, opts: &DisplayOptions, authors: &Authors
             }
             spun(*spin, *rect, vec![Draw::Clip { rect: *rect, items: inner }], out)
         }
+        Placed::RoundedClip { rect, radii, items } => {
+            let mut inner = Vec::new();
+            for it in items {
+                item_in(doc, it, opts, authors, alpha, outer, &mut inner);
+            }
+            out.push(Draw::RoundedClip { rect: *rect, radii: *radii, items: inner });
+        }
+        Placed::StrokePath { segs, width, color, dash, cap } => {
+            out.push(Draw::Path { segs: segs.clone(), fill: None, stroke: Some(*color), stroke_width: *width, dash: dash.clone(), cap: *cap });
+        }
         Placed::Cell { .. } | Placed::Object { .. } => {}
         Placed::Lines { story, path, para, l0, l1, x, y, turn } if turn.is_turned() => {
             let mut items = Vec::new();

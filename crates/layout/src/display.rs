@@ -126,6 +126,9 @@ pub enum Draw {
     /// `items` clipped to `rect` (a Drawing Canvas's members to its frame). Inside a
     /// [`Draw::Rotated`], `rect` is in the turned frame's (unturned) coordinates.
     Clip { rect: Rect, items: Vec<Draw> },
+    /// `items` clipped to `rect` with physical corner radii `[top_left, top_right, bottom_right, bottom_left]`
+    /// (a rounded table fragment's shading and inner gridlines).
+    RoundedClip { rect: Rect, radii: [f32; 4], items: Vec<Draw> },
     /// Text drawn from its outlines with WordArt effects (and bent, in a warped text box):
     /// `path` in page coordinates, painted as [`crate::wordart::art_layers`] says. `color` is the
     /// run's own colour, the fill when the effects set none. `text_bg`: as for [`Draw::Glyphs`].
@@ -145,4 +148,62 @@ impl Draw {
             TextDirection::Up => [0.0, -1.0, 1.0, 0.0, x, y],
         }
     }
+}
+
+/// Closed outline of `rect` with physical corner radii `[top_left, top_right, bottom_right, bottom_left]`.
+pub fn rounded_rect_path(rect: Rect, radii: [f32; 4]) -> BezPath {
+    // 4/3 * (sqrt(2) - 1) — standard cubic approximation of a quarter-circle arc.
+    const K: f64 = 0.552_284_749_830_793_6;
+    let (x0, y0, x1, y1) = (f64::from(rect.x), f64::from(rect.y), f64::from(rect.right()), f64::from(rect.bottom()));
+    let [tl, tr, br, bl] = radii.map(|r| if r.is_finite() && r > 0.0 { f64::from(r) } else { 0.0 });
+    let mut p = BezPath::new();
+    p.move_to((x0 + tl, y0));
+    p.line_to((x1 - tr, y0));
+    if tr > 0.0 {
+        let k = tr * (1.0 - K);
+        p.curve_to((x1 - k, y0), (x1, y0 + k), (x1, y0 + tr));
+    }
+    p.line_to((x1, y1 - br));
+    if br > 0.0 {
+        let k = br * (1.0 - K);
+        p.curve_to((x1, y1 - k), (x1 - k, y1), (x1 - br, y1));
+    }
+    p.line_to((x0 + bl, y1));
+    if bl > 0.0 {
+        let k = bl * (1.0 - K);
+        p.curve_to((x0 + k, y1), (x0, y1 - k), (x0, y1 - bl));
+    }
+    p.line_to((x0, y0 + tl));
+    if tl > 0.0 {
+        let k = tl * (1.0 - K);
+        p.curve_to((x0, y0 + k), (x0 + k, y0), (x0 + tl, y0));
+    }
+    p.close_path();
+    p
+}
+
+/// Whether `p` lies inside `rect` with physical corner radii `[top_left, top_right, bottom_right, bottom_left]`.
+pub fn rounded_rect_contains(rect: Rect, radii: [f32; 4], p: wordcraft_geom::Point) -> bool {
+    if !rect.contains(p) {
+        return false;
+    }
+    let [tl, tr, br, bl] = radii.map(|r| if r.is_finite() && r > 0.0 { r } else { 0.0 });
+    let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
+    if tl > 0.0 && p.x < x0 + tl && p.y < y0 + tl {
+        let (dx, dy) = (p.x - (x0 + tl), p.y - (y0 + tl));
+        return dx * dx + dy * dy <= tl * tl;
+    }
+    if tr > 0.0 && p.x > x1 - tr && p.y < y0 + tr {
+        let (dx, dy) = (p.x - (x1 - tr), p.y - (y0 + tr));
+        return dx * dx + dy * dy <= tr * tr;
+    }
+    if br > 0.0 && p.x > x1 - br && p.y > y1 - br {
+        let (dx, dy) = (p.x - (x1 - br), p.y - (y1 - br));
+        return dx * dx + dy * dy <= br * br;
+    }
+    if bl > 0.0 && p.x < x0 + bl && p.y > y1 - bl {
+        let (dx, dy) = (p.x - (x0 + bl), p.y - (y1 - bl));
+        return dx * dx + dy * dy <= bl * bl;
+    }
+    true
 }

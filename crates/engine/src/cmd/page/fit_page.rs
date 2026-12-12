@@ -272,7 +272,7 @@ fn item_story(item: &Placed) -> Option<&StoryRef> {
         | Placed::Graphic { story, .. }
         | Placed::Object { story, .. } => Some(story),
         Placed::Shape { object, .. } => object.as_ref().map(|pos| &pos.story),
-        Placed::Fill { .. } | Placed::Rule { .. } | Placed::Clip { .. } => None,
+        Placed::Fill { .. } | Placed::Rule { .. } | Placed::Clip { .. } | Placed::RoundedClip { .. } | Placed::StrokePath { .. } => None,
     }
 }
 
@@ -299,7 +299,7 @@ fn final_page_volume(doc: &Document, page: &Page) -> (usize, f32) {
         if let Placed::Lines { l0, l1, .. } = item {
             last_page_lines = last_page_lines.saturating_add(l1.saturating_sub(*l0));
         }
-        if !matches!(item, Placed::Fill { .. } | Placed::Rule { .. } | Placed::Clip { .. }) {
+        if !matches!(item, Placed::Fill { .. } | Placed::Rule { .. } | Placed::Clip { .. } | Placed::RoundedClip { .. } | Placed::StrokePath { .. }) {
             body_spans.push(item.vertical_span());
         }
     }

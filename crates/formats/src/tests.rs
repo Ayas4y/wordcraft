@@ -1322,3 +1322,41 @@ fn odt_list_item_later_paragraphs_stay_in_the_item() {
     assert!(one < still && still < two, "{html}");
     assert!(html[one..still].matches("</li>").count() == 0, "later paragraph left item 1: {html}");
 }
+
+#[test]
+fn html_export_writes_border_radius_for_rounded_tables_only() {
+    use wordcraft_doc::props::CornerRadius;
+    use wordcraft_doc::{Block, Document, Table};
+
+    let mut sq_doc = Document::from_text("");
+    sq_doc.body = vec![Block::Table(Table::new(2, 2, 200.0)).into()];
+    let sq_html = crate::html::export(&sq_doc).unwrap();
+    assert!(!sq_html.contains("border-radius"), "square table must not emit border-radius: {sq_html}");
+    assert!(sq_html.contains("border-collapse:collapse"), "square table keeps border-collapse:collapse: {sq_html}");
+
+    // Mixed document: square table, rounded LTR table, rounded RTL table.
+    let mut mix = Document::from_text("");
+    let t_sq = Table::new(1, 1, 100.0);
+    let mut t_ltr = Table::new(2, 2, 200.0);
+    t_ltr.props.corner_radius = Some(CornerRadius { top_start: 10.0, top_end: 4.0, bottom_end: 2.0, bottom_start: 0.0 });
+    let mut t_rtl = Table::new(2, 2, 200.0);
+    t_rtl.props.bidi_visual = true;
+    t_rtl.props.corner_radius = Some(CornerRadius { top_start: 10.0, top_end: 4.0, bottom_end: 2.0, bottom_start: 0.0 });
+    mix.body = vec![Block::Table(t_sq).into(), Block::Table(t_ltr).into(), Block::Table(t_rtl).into()];
+
+    for html in [crate::html::export(&mix).unwrap(), crate::html::export_fragment(&mix).unwrap()] {
+        let tags: Vec<&str> = html.match_indices("<table ").map(|(i, _)| &html[i..i + html[i..].find('>').unwrap() + 1]).collect();
+        assert_eq!(tags.len(), 3, "three tables exported: {html}");
+        assert!(!tags[0].contains("border-radius") && tags[0].contains("border-collapse:collapse"), "first table square: {}", tags[0]);
+        assert!(
+            tags[1].contains("border-collapse:separate") && tags[1].contains("border-radius:10pt 4pt 2pt 0"),
+            "LTR logical corners map to physical tl tr br bl: {}",
+            tags[1]
+        );
+        assert!(
+            tags[2].contains("border-collapse:separate") && tags[2].contains("border-radius:4pt 10pt 0 2pt"),
+            "RTL logical corners mirror horizontally: {}",
+            tags[2]
+        );
+    }
+}

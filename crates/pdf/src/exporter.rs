@@ -182,6 +182,14 @@ impl Exporter<'_> {
                 }
                 s.pop();
             }
+            Draw::RoundedClip { rect, radii, items } => {
+                let Some(clip) = crate::paint::rounded_rect_path(rect, *radii) else { return };
+                s.push_clip_path(&clip, &FillRule::NonZero);
+                for it in items {
+                    self.rotated_pictures(s, it);
+                }
+                s.pop();
+            }
             Draw::Image { decorative: true, .. } => self.tagged(s, Role::Artifact(ArtifactType::Other), None, |me, s| me.draw(s, d)),
             Draw::Image { alt, .. } => self.tagged(s, Role::Figure, Some(alt), |me, s| me.draw(s, d)),
             Draw::Figure { alt, draws, .. } => self.tagged(s, Role::Figure, Some(alt), |me, s| {
@@ -208,6 +216,14 @@ impl Exporter<'_> {
             // members): each draw in it tagged as it would be outside it.
             Draw::Clip { rect, items } => {
                 let Some(clip) = rect_path(rect) else { return };
+                s.push_clip_path(&clip, &FillRule::NonZero);
+                for it in items {
+                    self.line_item(s, it, idx);
+                }
+                s.pop();
+            }
+            Draw::RoundedClip { rect, radii, items } => {
+                let Some(clip) = crate::paint::rounded_rect_path(rect, *radii) else { return };
                 s.push_clip_path(&clip, &FillRule::NonZero);
                 for it in items {
                     self.line_item(s, it, idx);

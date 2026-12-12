@@ -10,15 +10,19 @@ use wordcraft_geom::Rect;
 
 use crate::boxes::BoxContext;
 use crate::para::{CellText, ClKind, ParaLayout};
+use crate::table_corners::{BorderSide, RowItemRole};
 use crate::{BoxInput, BoxLayout, Ctx, Placed, ViewMode, layout_box};
 
 /// Largest preferred table width, as a share of the text column, that a file can ask for.
 const MAX_WIDTH_SHARE: f32 = 10.0;
 
+#[derive(Clone)]
 pub struct RowLayout {
     pub height: f32,
     /// Items relative to the table's top-left (x) and the row's top (y).
     pub items: Vec<Placed>,
+    /// Per-item roles for rounded table fragments (empty when the table has square corners).
+    pub(crate) roles: Vec<RowItemRole>,
     /// The room the row keeps below its text: the bottom cell margin and border band. Part of a
     /// row split across pages keeps it too.
     pub bottom: f32,
@@ -31,6 +35,7 @@ pub struct RowLayout {
 }
 
 /// A cell of a [`RowLayout`].
+#[derive(Clone)]
 pub struct CellPart {
     /// Top cell margin and visible border band retained on a continuation.
     pub(crate) top: f32,
@@ -62,6 +67,9 @@ pub struct TableLayout {
     pub x: f32,
     pub width: f32,
     pub rows: Vec<RowLayout>,
+    /// A rounded table's drawn corner radii, physical `[top_left, top_right, bottom_right,
+    /// bottom_left]`: what its corner cells' text was kept clear of, on every fragment.
+    pub radii: Option<[f32; 4]>,
 }
 
 const DEFAULT_MARGINS: [f32; 4] = [0.0, 5.4, 0.0, 5.4];
@@ -145,6 +153,83 @@ fn natural_length(items: &[Placed]) -> f32 {
 /// The table's style with its based-on chain merged.
 fn table_style(ctx: &Ctx, t: &Table) -> Option<TableStyleProps> {
     ctx.doc.styles.table_style(t.props.style.as_deref()?)
+}
+
+/// How far in from a table edge a text box's corner `down` from the adjacent edge must start to
+/// stay `gap` clear of a rounded corner of radius `r`, as text on a straight edge stays `gap`
+/// clear of the border; 0 when the box is below the corner's curve.
+pub(crate) fn corner_clear_x(r: f32, gap: f32, down: f32) -> f32 {
+    let inner = r - gap;
+    if inner.is_nan() || inner <= 0.0 || down >= r {
+        return 0.0;
+    }
+    let dy = r - down;
+    if dy >= inner { r } else { r - (inner * inner - dy * dy).sqrt() }
+}
+
+/// How far down from a table edge a text box's corner `x` in from the adjacent edge must sit to
+/// stay `gap` clear of a rounded corner of radius `r` ([`corner_clear_x`] solved for depth).
+fn corner_clear_down(r: f32, gap: f32, x: f32) -> f32 {
+    let inner = r - gap;
+    if inner.is_nan() || inner <= 0.0 || x >= r {
+        return 0.0;
+    }
+    let dx = r - x;
+    if dx >= inner { r } else { r - (inner * inner - dx * dx).sqrt() }
+}
+
+/// Keeps a cell's text box clear of the table's rounded corners, whichever rows and columns the
+/// curves sweep over. `span` is the cell's `(left, right)` from the table's left edge in a table
+/// `width` wide; `top` and `bottom` are its text box's distances from the table's top and bottom
+/// edges. Each side gives up at most a quarter of the text's width; where that isn't enough the
+/// text moves down from a top corner (or up from a bottom one) until it is.
+fn corner_clearance(margins: &mut [f32; 4], [tl, tr, br, bl]: [f32; 4], span: (f32, f32), width: f32, top: f32, bottom: f32) {
+    let (gap_l, gap_r) = (margins[1], margins[3]);
+    let start_l = span.0 + margins[1];
+    let start_r = width - span.1 + margins[3];
+    let allow = (span.1 - span.0 - margins[1] - margins[3]).max(0.0) / 4.0;
+    let corners = [(tl, gap_l, start_l, true), (tr, gap_r, start_r, true), (bl, gap_l, start_l, false), (br, gap_r, start_r, false)];
+    let (mut push_top, mut push_bottom) = (0.0f32, 0.0f32);
+    for (r, gap, start, at_top) in corners {
+        let d = if at_top { top } else { bottom };
+        if corner_clear_x(r, gap, d) - start > allow {
+            let push = (corner_clear_down(r, gap, start + allow) - d).max(0.0);
+            if at_top { push_top = push_top.max(push) } else { push_bottom = push_bottom.max(push) }
+        }
+    }
+    margins[0] += push_top;
+    margins[2] += push_bottom;
+    let (top, bottom) = (top + push_top, bottom + push_bottom);
+    let need = |r: f32, gap: f32, start: f32, d: f32| (corner_clear_x(r, gap, d) - start).clamp(0.0, allow);
+    // Both sides grow alike, so centred text stays centred in its cell.
+    let extra = [need(tl, gap_l, start_l, top), need(bl, gap_l, start_l, bottom), need(tr, gap_r, start_r, top), need(br, gap_r, start_r, bottom)]
+        .into_iter()
+        .fold(0.0f32, f32::max);
+    margins[1] += extra;
+    margins[3] += extra;
+}
+
+/// The last row of the cell at grid column `g` of row `ri`, through its vertical merge.
+fn merge_end(t: &Table, ri: usize, g: usize) -> usize {
+    let mut k = ri;
+    while t.rows.get(k + 1).is_some_and(|r| {
+        let mut gx = r.first_grid();
+        r.cells.iter().any(|x| {
+            let at = gx;
+            gx += x.span();
+            at == g && x.props.vmerge == VMerge::Continue
+        })
+    }) {
+        k += 1;
+    }
+    k
+}
+
+/// Where a rounded table's corners are and how tall its rows are, from a layout as if square:
+/// what [`corner_clearance`] keeps each cell's text clear of.
+struct Corners<'a> {
+    radii: [f32; 4],
+    heights: &'a [f32],
 }
 
 /// The table's default cell margins: its own, else its style's, else Word's.
@@ -660,7 +745,34 @@ pub(crate) fn merge_rows_after(t: &Table, ri: usize) -> usize {
 
 /// [`layout_table`], or with `only` = (row, room) just that row, its merged cells aligned within
 /// `room` (see [`layout_table_row_in`]).
+///
+/// A rounded table is laid out twice: first as if square, which gives its size, so the radii it
+/// is drawn with, and its rows' places, then with every cell's text kept clear of the corners
+/// there. The extra room only makes rows taller, so each text box ends up at least as far from
+/// the corners as the second pass assumed, and the radii stay the first pass's, so the room
+/// can't grow the corners it makes room for.
 fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], avail: f32, depth: usize, only: Option<(usize, f32)>) -> TableLayout {
+    let snap = (ctx.counters.clone(), ctx.eq_count);
+    let (square, heights) = layout_table_rows_with(ctx, story, t, path, avail, depth, only, None);
+    let Some(radii) = square.radii.filter(|r| r.iter().any(|&v| v > 0.0)) else { return square };
+    // The cells' list and equation numbers count once.
+    (ctx.counters, ctx.eq_count) = snap;
+    layout_table_rows_with(ctx, story, t, path, avail, depth, only, Some(Corners { radii, heights: &heights })).0
+}
+
+/// [`layout_table_rows`] with the `corners` its cells keep clear of, once known; also the rows'
+/// heights.
+#[allow(clippy::too_many_arguments)]
+fn layout_table_rows_with(
+    ctx: &mut Ctx,
+    story: StoryRef,
+    t: &Table,
+    path: &[u32],
+    avail: f32,
+    depth: usize,
+    only: Option<(usize, f32)>,
+    corners: Option<Corners<'_>>,
+) -> (TableLayout, Vec<f32>) {
     let style = table_style(ctx, t);
     // Cell text formatting and looks per set of style parts, built once per table.
     let mut cell_text: Vec<(Region, CellText)> = Vec::new();
@@ -700,8 +812,7 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
             // cell's `w:left` border on its right.
             let (x0, x1) = if rtl { ((acc - x1).max(0.0), (acc - x0).max(0.0)) } else { (x0, x1) };
             let m = cell.props.resolved_margins(margins_def);
-            let margins = [row_top, m[1], row_bottom, m[3]];
-            let cw = (x1 - x0 - margins[1] - margins[3]).max(4.0);
+            let mut margins = [row_top, m[1], row_bottom, m[3]];
             let region = region_of(t, style.as_ref(), ri, g, span, ncols);
             // Conditional formatting, later parts winning (ECMA-376 §17.7.6): whole table, column
             // bands, row bands, first/last column, header/total row, corner cells.
@@ -744,6 +855,15 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
                     .map(|above| band(above.borders.bottom))
                     .fold(0.0, f32::max)
             };
+            if let Some(c) = &corners
+                && cell.props.vmerge != VMerge::Continue
+            {
+                let above: f32 = c.heights.iter().take(ri).sum();
+                let below: f32 = c.heights.iter().skip(merge_end(t, ri, g) + 1).sum();
+                let (top, bottom) = (above + margins[0] + band_t, below + margins[2] + band_b);
+                corner_clearance(&mut margins, c.radii, (x0, x1), acc, top, bottom);
+            }
+            let cw = (x1 - x0 - margins[1] - margins[3]).max(4.0);
             let insets = margins[0] + margins[2] + band_t + band_b;
             let turn = cell.props.text_direction;
             let mut turned = None;
@@ -842,7 +962,9 @@ fn layout_table_rows(ctx: &mut Ctx, story: StoryRef, t: &Table, path: &[u32], av
         rows.push(cells);
     }
     grow_vertical_merges(&rows, &mut heights);
-    finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, only })
+    let radii = corners.map(|c| c.radii);
+    let all = heights.clone();
+    (finish_table_rows(ctx, TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, only, radii }), all)
 }
 
 fn grow_vertical_merges(rows: &[Vec<CellBox>], heights: &mut [f32]) {
@@ -879,13 +1001,15 @@ struct TableRows<'a> {
     total: f32,
     /// Only this row (and the room under its top for its merged cells), when set.
     only: Option<(usize, f32)>,
+    /// The drawn corner radii, when already known ([`layout_table_rows`]).
+    radii: Option<[f32; 4]>,
 }
 
 /// Place the laid-out cells of every row: vertical alignment, turned text, borders and the cell
 /// rectangles, clipped where the row's exact height or a fixed table's column is too small for
 /// the cell's text.
 fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
-    let TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, only } = input;
+    let TableRows { story, table: t, path, depth, cell_text, rows, heights, bottoms, edges, x, total, only, radii } = input;
     // Grid columns holding a vertical-merge continuation, per row.
     let cont: Vec<Vec<usize>> = t
         .rows
@@ -903,6 +1027,19 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
         })
         .collect();
     // Second pass: place cells with their row height, fills and borders.
+    // The radii it is drawn with: the request, scaled down only where two corners on one edge
+    // would overlap (CSS `border-radius`).
+    let radii = t
+        .props
+        .corner_radius
+        .filter(|r| !r.is_zero())
+        .map(|cr| radii.unwrap_or_else(|| cr.effective(t.props.bidi_visual, total, heights.iter().sum())));
+    let track_roles = radii.is_some();
+    if let Some(drawn) = radii
+        && only.is_none()
+    {
+        ctx.table_radii.insert((story, path.to_vec()), drawn);
+    }
     let mut out = Vec::with_capacity(rows.len());
     for (ri, cells) in rows.into_iter().enumerate() {
         if only.is_some_and(|(row, _)| row != ri) {
@@ -911,6 +1048,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
         let rh = heights.get(ri).copied().unwrap_or(0.0);
         let exact = t.rows.get(ri).is_some_and(|r| r.props.height_rule == HeightRule::Exact && r.props.height.is_some_and(|h| h > 0.0));
         let mut items = Vec::new();
+        let mut roles = Vec::new();
         let mut parts = Vec::with_capacity(cells.len());
         for (ci, c) in cells.into_iter().enumerate() {
             let first = items.len();
@@ -927,7 +1065,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             if c.vmerge != VMerge::Continue
                 && let Some(f) = c.fill
             {
-                items.push(Placed::Fill { rect, color: f });
+                push_row_item(&mut items, &mut roles, track_roles, Placed::Fill { rect, color: f }, RowItemRole::CellBg);
             }
             // Its background picture, over the shading and under the text, cut off at its edges.
             if c.vmerge != VMerge::Continue
@@ -935,7 +1073,13 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             {
                 let images = cell_picture(pic, rect, story, path);
                 if !images.is_empty() {
-                    items.push(Placed::Clip { rect, spin: wordcraft_geom::Spin::default(), items: images });
+                    push_row_item(
+                        &mut items,
+                        &mut roles,
+                        track_roles,
+                        Placed::Clip { rect, spin: wordcraft_geom::Spin::default(), items: images },
+                        RowItemRole::CellBg,
+                    );
                 }
             }
             // Behind-text frames count towards vertical alignment even without inline content.
@@ -998,7 +1142,7 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             let content = items.len();
             for mut it in cell_items {
                 it.translate(0.0, dy);
-                items.push(it);
+                push_row_item(&mut items, &mut roles, track_roles, it, RowItemRole::Content);
             }
             let align = (dy > 0.0).then_some(CellAlign { content: content..items.len(), valign: c.valign, dy, height: align_h });
             let b = c.borders;
@@ -1009,41 +1153,79 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
             let (hx0, hx1) = (x0 - half(b.left), x1 + half(b.right));
             let top_vis = c.vmerge != VMerge::Continue;
             if top_vis && let Some(e) = b.top.filter(Border::is_visible) {
-                items.push(Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e });
+                push_row_item(
+                    &mut items,
+                    &mut roles,
+                    track_roles,
+                    Placed::Rule { x0: hx0, y0, x1: hx1, y1: y0, border: e },
+                    RowItemRole::CellBorder { side: BorderSide::Top, start: x0, end: x1 },
+                );
             }
             let last_of_merge = c.vmerge == VMerge::None || !cont.get(ri + 1).is_some_and(|v| v.contains(&c.g));
             if last_of_merge && let Some(e) = b.bottom.filter(Border::is_visible) {
-                items.push(Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e });
+                push_row_item(
+                    &mut items,
+                    &mut roles,
+                    track_roles,
+                    Placed::Rule { x0: hx0, y0: y1, x1: hx1, y1, border: e },
+                    RowItemRole::CellBorder { side: BorderSide::Bottom, start: x0, end: x1 },
+                );
             }
             if let Some(e) = b.left.filter(Border::is_visible) {
-                items.push(Placed::Rule { x0, y0, x1: x0, y1, border: e });
+                push_row_item(
+                    &mut items,
+                    &mut roles,
+                    track_roles,
+                    Placed::Rule { x0, y0, x1: x0, y1, border: e },
+                    RowItemRole::CellBorder { side: BorderSide::Left, start: y0, end: y1 },
+                );
             }
             if let Some(e) = b.right.filter(Border::is_visible) {
-                items.push(Placed::Rule { x0: x1, y0, x1, y1, border: e });
+                push_row_item(
+                    &mut items,
+                    &mut roles,
+                    track_roles,
+                    Placed::Rule { x0: x1, y0, x1, y1, border: e },
+                    RowItemRole::CellBorder { side: BorderSide::Right, start: y0, end: y1 },
+                );
             }
-            items.push(Placed::Cell {
-                rect: Rect::new(c.x, 0.0, c.w, if c.vmerge == VMerge::Continue { rh } else { span_h }),
-                covered: c.vmerge == VMerge::Continue,
-                table: wordcraft_doc::Path(path.to_vec()),
-                row: ri,
-                cell: ci,
-                story,
-                // A fixed table's cell too narrow for any text (its lines are laid out 4 pt wide)
-                // clips them, as Word does, rather than letting them run past its edges.
-                clip: (exact && c.h > span_h + 0.01) || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
-            });
+            push_row_item(
+                &mut items,
+                &mut roles,
+                track_roles,
+                Placed::Cell {
+                    rect: Rect::new(c.x, 0.0, c.w, if c.vmerge == VMerge::Continue { rh } else { span_h }),
+                    covered: c.vmerge == VMerge::Continue,
+                    table: wordcraft_doc::Path(path.to_vec()),
+                    row: ri,
+                    cell: ci,
+                    story,
+                    // A fixed table's cell too narrow for any text (its lines are laid out 4 pt wide)
+                    // clips them, as Word does, rather than letting them run past its edges.
+                    clip: (exact && c.h > span_h + 0.01) || (t.props.fixed && c.w - c.margins[1] - c.margins[3] < 4.0),
+                },
+                RowItemRole::CellArea,
+            );
             let top = c.margins[0] + c.borders.top.filter(Border::is_visible).map_or(0.0, |b| b.width.clamp(0.0, 12.0));
             parts.push(CellPart { top, items: first..items.len(), end, align });
         }
         out.push(RowLayout {
             height: rh,
             items,
+            roles,
             bottom: bottoms.get(ri).copied().unwrap_or(0.0),
             edge: edges.get(ri).copied().unwrap_or(0.0),
             cells: parts,
         });
     }
-    TableLayout { x, width: total, rows: out }
+    TableLayout { x, width: total, rows: out, radii }
+}
+
+fn push_row_item(items: &mut Vec<Placed>, roles: &mut Vec<RowItemRole>, track_roles: bool, item: Placed, role: RowItemRole) {
+    items.push(item);
+    if track_roles {
+        roles.push(role);
+    }
 }
 
 /// Split a row at `cut` (points below the row's top) so the part above fits on this page.
@@ -1174,7 +1356,21 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
                             y + l.top - base
                         })
                     }
-                    Placed::Image { rect, .. } | Placed::Shape { rect, .. } | Placed::Graphic { rect, .. } | Placed::Clip { rect, .. } => {
+                    Placed::Image { rect, .. }
+                    | Placed::Shape { rect, .. }
+                    | Placed::Graphic { rect, .. }
+                    | Placed::Clip { rect, .. }
+                    | Placed::RoundedClip { rect, .. } => {
+                        if fits(rect.bottom()) {
+                            *kept = true;
+                            None
+                        } else {
+                            runs_over(rect.y, rect.bottom());
+                            Some(rect.y)
+                        }
+                    }
+                    Placed::StrokePath { segs, .. } => {
+                        let rect = crate::placed::segs_bounds(segs);
                         if fits(rect.bottom()) {
                             *kept = true;
                             None
@@ -1221,128 +1417,238 @@ fn split_row_with(row: &RowLayout, cut: f32, whole_cells: bool) -> Option<(RowLa
     // What runs to the row's bottom (cell areas, shading, side borders) ends at the
     // continuation's.
     let rest = (row.height - height).max(0.0);
-    let geo_shift = |bottom: f32, shift: f32| if bottom >= row.height - 0.01 { rest } else { shift };
-    let (mut a, mut b) = (Vec::new(), Vec::new());
+    let mut out = SplitParts::new(!row.roles.is_empty());
     let mut parts = Vec::with_capacity(cells.len());
     for ((((c, items), splits), &shift), end) in row.cells.iter().zip(&cells).zip(&splits).zip(&shifts).zip(&ends) {
-        let start = b.len();
-        for (it, &split) in items.iter().zip(splits) {
-            // A background picture: the part above the cut stays, and the continuation's area
-            // shows the rest of it, from the cut down.
-            if let Placed::Clip { rect, spin, items: pictures } = it
-                && background(it)
-            {
-                let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
-                a.extend(above.map(|rect| Placed::Clip { rect, spin: *spin, items: pictures.clone() }));
-                b.extend(below.map(|r| {
-                    let mut pictures = pictures.clone();
-                    for p in &mut pictures {
-                        p.translate(0.0, r.y - rect.y.max(cut));
-                    }
-                    Placed::Clip { rect: r, spin: *spin, items: pictures }
-                }));
-                continue;
-            }
-            if let Some(r) = it.turned_bounds() {
-                let mut it = it.clone();
-                if fits(r.bottom()) {
-                    a.push(it);
-                } else {
-                    it.translate(0.0, -shift);
-                    b.push(it);
-                }
-                continue;
-            }
-            match it {
-                Placed::Lines { story, path, para, l0, l1, x, y, turn } => {
-                    let base = para.lines.get(*l0).map(|l| l.top).unwrap_or(0.0);
-                    if split > *l0 {
-                        a.push(Placed::Lines {
-                            story: *story,
-                            path: path.clone(),
-                            para: para.clone(),
-                            l0: *l0,
-                            l1: split,
-                            x: *x,
-                            y: *y,
-                            turn: *turn,
-                        });
-                    }
-                    if split < *l1 {
-                        let top = para.lines.get(split).map(|l| y + l.top - base).unwrap_or(*y);
-                        b.push(Placed::Lines {
-                            story: *story,
-                            path: path.clone(),
-                            para: para.clone(),
-                            l0: split,
-                            l1: *l1,
-                            x: *x,
-                            y: top - shift,
-                            turn: *turn,
-                        });
-                    }
-                }
-                Placed::Image { rect, .. }
-                | Placed::Shape { rect, .. }
-                | Placed::Graphic { rect, .. }
-                | Placed::Clip { rect, .. }
-                | Placed::Object { rect, .. } => {
-                    if fits(rect.bottom()) {
-                        a.push(it.clone());
-                    } else {
-                        let mut it = it.clone();
-                        it.translate(0.0, -shift);
-                        b.push(it);
-                    }
-                }
-                // Shading and cell areas: the part above the cut stays, the rest moves up with the
-                // continuation (a nested table's cell below the cut moves whole).
-                Placed::Fill { rect, color } => {
-                    let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
-                    a.extend(above.map(|rect| Placed::Fill { rect, color: *color }));
-                    b.extend(below.map(|rect| Placed::Fill { rect, color: *color }));
-                }
-                Placed::Cell { rect, covered, table, row: r, cell, story, clip } => {
-                    let (above, below) = split_rect(*rect, cut, geo_shift(rect.bottom(), shift));
-                    let cell_at =
-                        |rect| Placed::Cell { rect, covered: *covered, table: table.clone(), row: *r, cell: *cell, story: *story, clip: *clip };
-                    a.extend(above.map(cell_at));
-                    b.extend(below.map(cell_at));
-                }
-                Placed::Rule { x0, y0, x1, y1, border } => {
-                    if (y0 - y1).abs() < 0.01 {
-                        // Horizontal: the top edge stays, the bottom edge moves; both fragments close.
-                        if *y0 <= 0.01 {
-                            a.push(it.clone());
-                            b.push(Placed::Rule { x0: *x0, y0: 0.0, x1: *x1, y1: 0.0, border: *border });
-                        } else if *y0 >= row.height - 0.01 {
-                            a.push(Placed::Rule { x0: *x0, y0: cut, x1: *x1, y1: cut, border: *border });
-                            b.push(Placed::Rule { x0: *x0, y0: y0 - rest, x1: *x1, y1: y1 - rest, border: *border });
-                        } else if *y0 <= cut {
-                            a.push(it.clone());
-                        } else {
-                            b.push(Placed::Rule { x0: *x0, y0: y0 - shift, x1: *x1, y1: y1 - shift, border: *border });
-                        }
-                    } else {
-                        let (t, bt) = (y0.min(*y1), y0.max(*y1));
-                        if t < cut {
-                            a.push(Placed::Rule { x0: *x0, y0: t, x1: *x1, y1: bt.min(cut), border: *border });
-                        }
-                        if bt > cut {
-                            let shift = geo_shift(bt, shift);
-                            b.push(Placed::Rule { x0: *x0, y0: (t - shift).max(0.0), x1: *x1, y1: bt - shift, border: *border });
-                        }
-                    }
-                }
-            }
+        let start = out.b.len();
+        let ctx = SplitCellCtx { cut, limit, shift, rest, row_height: row.height };
+        for (idx, (it, &split)) in items.iter().zip(splits).enumerate() {
+            let role = row.roles.get(c.items.start + idx).copied().unwrap_or(RowItemRole::Content);
+            split_cell_item(it, split, role, background(it), ctx, &mut out);
         }
-        parts.push(CellPart { top: c.top, items: start..b.len(), end: end.map(|e| e - shift), align: None });
+        parts.push(CellPart { top: c.top, items: start..out.b.len(), end: end.map(|e| e - shift), align: None });
     }
     // The part left on the page is placed and never split again.
     Some((
-        RowLayout { height: cut, items: a, bottom: row.bottom, edge: 0.0, cells: Vec::new() },
-        RowLayout { height, items: b, bottom: row.bottom, edge: row.edge, cells: parts },
+        RowLayout { height: cut, items: out.a, roles: out.a_roles, bottom: row.bottom, edge: 0.0, cells: Vec::new() },
+        RowLayout { height, items: out.b, roles: out.b_roles, bottom: row.bottom, edge: row.edge, cells: parts },
     ))
+}
+
+#[derive(Clone, Copy)]
+struct SplitCellCtx {
+    cut: f32,
+    limit: f32,
+    shift: f32,
+    rest: f32,
+    row_height: f32,
+}
+
+impl SplitCellCtx {
+    fn fits(self, bottom: f32) -> bool {
+        bottom <= self.limit + 0.01
+    }
+
+    fn geo_shift(self, bottom: f32) -> f32 {
+        if bottom >= self.row_height - 0.01 { self.rest } else { self.shift }
+    }
+}
+
+struct SplitParts {
+    track_roles: bool,
+    a: Vec<Placed>,
+    b: Vec<Placed>,
+    a_roles: Vec<RowItemRole>,
+    b_roles: Vec<RowItemRole>,
+}
+
+impl SplitParts {
+    fn new(track_roles: bool) -> Self {
+        Self { track_roles, a: Vec::new(), b: Vec::new(), a_roles: Vec::new(), b_roles: Vec::new() }
+    }
+
+    fn push_a(&mut self, item: Placed, role: RowItemRole) {
+        self.a.push(item);
+        if self.track_roles {
+            self.a_roles.push(role);
+        }
+    }
+
+    fn push_b(&mut self, item: Placed, role: RowItemRole) {
+        self.b.push(item);
+        if self.track_roles {
+            self.b_roles.push(role);
+        }
+    }
+}
+
+fn split_cell_item(it: &Placed, split: usize, role: RowItemRole, is_bg: bool, ctx: SplitCellCtx, out: &mut SplitParts) {
+    // A background picture: the part above the cut stays, and the continuation's area
+    // shows the rest of it, from the cut down.
+    if let Placed::Clip { rect, spin, items: pictures } = it
+        && is_bg
+    {
+        let (above, below) = split_rect(*rect, ctx.cut, ctx.geo_shift(rect.bottom()));
+        if let Some(rect) = above {
+            out.push_a(Placed::Clip { rect, spin: *spin, items: pictures.clone() }, role);
+        }
+        if let Some(r) = below {
+            let mut pictures = pictures.clone();
+            for p in &mut pictures {
+                p.translate(0.0, r.y - rect.y.max(ctx.cut));
+            }
+            out.push_b(Placed::Clip { rect: r, spin: *spin, items: pictures }, role);
+        }
+        return;
+    }
+    if let Some(r) = it.turned_bounds() {
+        let mut it = it.clone();
+        if ctx.fits(r.bottom()) {
+            out.push_a(it, role);
+        } else {
+            it.translate(0.0, -ctx.shift);
+            out.push_b(it, role);
+        }
+        return;
+    }
+    match it {
+        Placed::Lines { story, path, para, l0, l1, x, y, turn } => {
+            let base = para.lines.get(*l0).map(|l| l.top).unwrap_or(0.0);
+            if split > *l0 {
+                out.push_a(
+                    Placed::Lines { story: *story, path: path.clone(), para: para.clone(), l0: *l0, l1: split, x: *x, y: *y, turn: *turn },
+                    role,
+                );
+            }
+            if split < *l1 {
+                let top = para.lines.get(split).map(|l| y + l.top - base).unwrap_or(*y);
+                out.push_b(
+                    Placed::Lines {
+                        story: *story,
+                        path: path.clone(),
+                        para: para.clone(),
+                        l0: split,
+                        l1: *l1,
+                        x: *x,
+                        y: top - ctx.shift,
+                        turn: *turn,
+                    },
+                    role,
+                );
+            }
+        }
+        Placed::Image { rect, .. }
+        | Placed::Shape { rect, .. }
+        | Placed::Graphic { rect, .. }
+        | Placed::Clip { rect, .. }
+        | Placed::Object { rect, .. } => {
+            if ctx.fits(rect.bottom()) {
+                out.push_a(it.clone(), role);
+            } else {
+                let mut it = it.clone();
+                it.translate(0.0, -ctx.shift);
+                out.push_b(it, role);
+            }
+        }
+        // A nested rounded table's shading and outer border: like a background picture, the
+        // part above the cut stays and the continuation shows the rest. Only the table's real
+        // corners stay round; the break edges are square.
+        Placed::RoundedClip { rect, radii, items } => {
+            let (above, below) = split_rect(*rect, ctx.cut, ctx.geo_shift(rect.bottom()));
+            if let Some(a) = above {
+                let r = [radii[0], radii[1], 0.0, 0.0];
+                let r = if below.is_some() { r } else { *radii };
+                out.push_a(Placed::RoundedClip { rect: a, radii: fit_radii(r, a.h), items: items.clone() }, role);
+            }
+            if let Some(b) = below {
+                let mut items = items.clone();
+                for p in &mut items {
+                    p.translate(0.0, b.y - rect.y.max(ctx.cut));
+                }
+                let r = if above.is_some() { [0.0, 0.0, radii[2], radii[3]] } else { *radii };
+                out.push_b(Placed::RoundedClip { rect: b, radii: fit_radii(r, b.h), items }, role);
+            }
+        }
+        Placed::StrokePath { segs, width, .. } => {
+            let rect = crate::placed::segs_bounds(segs);
+            if ctx.fits(rect.bottom()) {
+                out.push_a(it.clone(), role);
+            } else if rect.y >= ctx.cut {
+                let mut it = it.clone();
+                it.translate(0.0, -ctx.shift);
+                out.push_b(it, role);
+            } else {
+                // Crossing the cut: each part draws the path cut off at the break, with room
+                // around the path for the stroke's width.
+                let pad = width.max(0.0) * 2.0 + 1.0;
+                let shift = ctx.geo_shift(rect.bottom());
+                let above = Rect::new(rect.x - pad, rect.y - pad, rect.w + 2.0 * pad, ctx.cut - rect.y + pad);
+                out.push_a(Placed::Clip { rect: above, spin: wordcraft_geom::Spin::default(), items: vec![it.clone()] }, role);
+                let top = (ctx.cut - shift).max(0.0);
+                let mut moved = it.clone();
+                moved.translate(0.0, top - ctx.cut);
+                let below = Rect::new(rect.x - pad, top, rect.w + 2.0 * pad, rect.bottom() + pad - ctx.cut);
+                out.push_b(Placed::Clip { rect: below, spin: wordcraft_geom::Spin::default(), items: vec![moved] }, role);
+            }
+        }
+        // Shading and cell areas: the part above the cut stays, the rest moves up with the
+        // continuation (a nested table's cell below the cut moves whole).
+        Placed::Fill { rect, color } => {
+            let (above, below) = split_rect(*rect, ctx.cut, ctx.geo_shift(rect.bottom()));
+            if let Some(rect) = above {
+                out.push_a(Placed::Fill { rect, color: *color }, role);
+            }
+            if let Some(rect) = below {
+                out.push_b(Placed::Fill { rect, color: *color }, role);
+            }
+        }
+        Placed::Cell { rect, covered, table, row: r, cell, story, clip } => {
+            let (above, below) = split_rect(*rect, ctx.cut, ctx.geo_shift(rect.bottom()));
+            let cell_at = |rect| Placed::Cell { rect, covered: *covered, table: table.clone(), row: *r, cell: *cell, story: *story, clip: *clip };
+            if let Some(rect) = above {
+                out.push_a(cell_at(rect), role);
+            }
+            if let Some(rect) = below {
+                out.push_b(cell_at(rect), role);
+            }
+        }
+        Placed::Rule { x0, y0, x1, y1, border } => split_rule_item((*x0, *y0, *x1, *y1), *border, role, ctx, out),
+    }
+}
+
+fn split_rule_item((x0, y0, x1, y1): (f32, f32, f32, f32), border: Border, role: RowItemRole, ctx: SplitCellCtx, out: &mut SplitParts) {
+    if (y0 - y1).abs() < 0.01 {
+        // Horizontal: the top edge stays, the bottom edge moves; both fragments close.
+        if y0 <= 0.01 {
+            out.push_a(Placed::Rule { x0, y0, x1, y1, border }, role);
+            out.push_b(Placed::Rule { x0, y0: 0.0, x1, y1: 0.0, border }, role);
+        } else if y0 >= ctx.row_height - 0.01 {
+            out.push_a(Placed::Rule { x0, y0: ctx.cut, x1, y1: ctx.cut, border }, role);
+            out.push_b(Placed::Rule { x0, y0: y0 - ctx.rest, x1, y1: y1 - ctx.rest, border }, role);
+        } else if y0 <= ctx.cut {
+            out.push_a(Placed::Rule { x0, y0, x1, y1, border }, role);
+        } else {
+            out.push_b(Placed::Rule { x0, y0: y0 - ctx.shift, x1, y1: y1 - ctx.shift, border }, role);
+        }
+    } else {
+        let (t, bt) = (y0.min(y1), y0.max(y1));
+        if t < ctx.cut {
+            let ra = match role {
+                RowItemRole::CellBorder { side, .. } => RowItemRole::CellBorder { side, start: t, end: bt.min(ctx.cut) },
+                other => other,
+            };
+            out.push_a(Placed::Rule { x0, y0: t, x1, y1: bt.min(ctx.cut), border }, ra);
+        }
+        if bt > ctx.cut {
+            let shift = ctx.geo_shift(bt);
+            let (bs, be) = ((t - shift).max(0.0), bt - shift);
+            let rb = match role {
+                RowItemRole::CellBorder { side, .. } => RowItemRole::CellBorder { side, start: bs, end: be },
+                other => other,
+            };
+            out.push_b(Placed::Rule { x0, y0: bs, x1, y1: be, border }, rb);
+        }
+    }
 }
 
 type CellItems<'a> = Vec<std::borrow::Cow<'a, [Placed]>>;
@@ -1529,6 +1835,13 @@ fn cell_picture(pic: &wordcraft_doc::props::CellPicture, rect: Rect, story: Stor
 
 /// The parts of `r` above `cut` and below it, the latter moved up by `shift` (onto the
 /// continuation of a row split at `cut`).
+/// Corner radii `[tl, tr, br, bl]` scaled down together so the two on each side of a piece
+/// `height` tall fit in it.
+fn fit_radii(r: [f32; 4], height: f32) -> [f32; 4] {
+    let need = (r[0] + r[3]).max(r[1] + r[2]);
+    if need > height && need > 0.0 { r.map(|v| v * (height.max(0.0) / need)) } else { r }
+}
+
 fn split_rect(r: Rect, cut: f32, shift: f32) -> (Option<Rect>, Option<Rect>) {
     let above = (r.y < cut).then(|| Rect::new(r.x, r.y, r.w, (r.bottom().min(cut) - r.y).max(0.0)));
     let top = (r.y - shift).max(0.0);

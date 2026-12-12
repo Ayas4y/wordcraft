@@ -24,6 +24,7 @@ mod numeral;
 mod pages;
 mod styleref;
 mod table_contact;
+mod table_corners;
 mod table_first_line;
 mod textbox;
 mod vertical;
@@ -6198,6 +6199,7 @@ fn split_row_rejects_a_hostile_cut() {
         edge: 0.0,
         height,
         items: vec![line(0.0), line(150.0)],
+        roles: Vec::new(),
         bottom,
         cells: vec![CellPart { top: 2.0, items: 0..2, end: Some(170.0), align: None }],
     };
@@ -11284,6 +11286,7 @@ fn a_split_row_moves_shading_below_the_cut_with_it() {
         edge: 0.0,
         height: 200.0,
         items: vec![line_row(0.0), line_row(150.0), fill(0.0, 200.0), fill(150.0, 50.0)],
+        roles: Vec::new(),
         bottom: 0.0,
         cells: vec![CellPart { top: 2.0, items: 0..4, end: None, align: None }],
     };
@@ -15289,6 +15292,7 @@ fn split_cell_moves_image_frame() {
             bottom: 4.0,
             edge: 0.0,
             items: vec![kept, image, frame],
+            roles: Vec::new(),
             cells: vec![CellPart { top, items: 0..3, end: Some(170.0), align: None }],
         };
         let (first, rest) = split_row(&row, 100.0).unwrap();

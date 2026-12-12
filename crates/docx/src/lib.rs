@@ -4,6 +4,7 @@
 //! between the shared `craft-wordmodel` and WordCraft's application document model.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod corner_radius;
 mod fit;
 mod model_bridge;
 
@@ -64,31 +65,44 @@ pub fn read_with(bytes: &[u8], opts: &ReadOptions) -> Result<wordcraft_doc::Docu
         craft_docx::ReadOptions { password: opts.password, chunks: opts.chunks.as_ref().map(|_| &bridge_importer as craft_docx::ChunkImporter) };
 
     let shared = craft_docx::read_with(bytes, &shared_opts)?;
-    from_shared_model(shared)
+    let mut doc = from_shared_model(shared)?;
+    corner_radius::read_from_package(bytes, opts.password, &mut doc);
+    Ok(doc)
 }
 
 /// Read a Word XML file (`.xml`).
 pub fn read_xml(bytes: &[u8]) -> Result<wordcraft_doc::Document, DocxError> {
     let shared = craft_docx::read_xml(bytes)?;
-    from_shared_model(shared)
+    let mut doc = from_shared_model(shared)?;
+    corner_radius::read_from_flat(bytes, &mut doc);
+    Ok(doc)
 }
 
 /// Write a document as `.docx`.
 pub fn write(doc: &wordcraft_doc::Document) -> Result<Vec<u8>, DocxError> {
-    let shared = to_shared_model(doc)?;
-    craft_docx::write(&shared)
+    write_as(doc, Flavor::Document)
 }
 
 /// Write a document with a specific package flavor.
 pub fn write_as(doc: &wordcraft_doc::Document, flavor: Flavor) -> Result<Vec<u8>, DocxError> {
-    let shared = to_shared_model(doc)?;
-    craft_docx::write_as(&shared, flavor)
+    let mut shared = to_shared_model(doc)?;
+    if !corner_radius::has_any(doc) {
+        return craft_docx::write_as(&shared, flavor);
+    }
+    let plan = corner_radius::encode_into_shared(doc, &mut shared);
+    let zip_bytes = craft_docx::write_as(&shared, flavor)?;
+    corner_radius::inject_into_zip(&zip_bytes, &plan)
 }
 
 /// Write a document as a Flat OPC XML file.
 pub fn write_flat(doc: &wordcraft_doc::Document) -> Result<Vec<u8>, DocxError> {
-    let shared = to_shared_model(doc)?;
-    craft_docx::write_flat(&shared)
+    let mut shared = to_shared_model(doc)?;
+    if !corner_radius::has_any(doc) {
+        return craft_docx::write_flat(&shared);
+    }
+    let plan = corner_radius::encode_into_shared(doc, &mut shared);
+    let flat_bytes = craft_docx::write_flat(&shared)?;
+    corner_radius::inject_into_flat(&flat_bytes, &plan)
 }
 
 /// Write a document as Word 2003 XML.

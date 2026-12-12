@@ -3709,3 +3709,34 @@ fn chart_and_equation_text_keep_their_pdf_bytes() {
         ["B", "o", "d", "y", " ", "t", "e", "x", "R", "v", "n", "u", "2", "0", "4", "+", "1", equation_x].into_iter().map(String::from).collect();
     assert_eq!(shown, expected, "math face: {}", math_face.family);
 }
+
+#[test]
+fn rounded_table_exports_to_pdf_with_curve_and_clip() {
+    use wordcraft_doc::props::{Border, Borders, CornerRadius, HeightRule, Rgb};
+    use wordcraft_doc::{Block, Table};
+
+    let make = |radius: Option<CornerRadius>| {
+        let mut d = Document::from_text("");
+        let mut t = Table::new(2, 2, 200.0);
+        t.props.borders = Some(Borders::all(Border::single(1.5)));
+        for row in &mut t.rows {
+            for c in &mut row.cells {
+                c.props.shading = Some(Rgb(0xD0, 0xE0, 0xF0));
+            }
+        }
+        t.props.corner_radius = radius;
+        for r in 0..2 {
+            t.rows[r].props.height = Some(30.0);
+            t.rows[r].props.height_rule = HeightRule::AtLeast;
+        }
+        d.body = vec![Block::Table(t).into()];
+        d
+    };
+    let opts = PdfOptions { compress: false, ..Default::default() };
+    let sq_pdf = export(&make(None), &opts).expect("square pdf");
+    let rnd_pdf = export(&make(Some(CornerRadius::uniform(10.0))), &opts).expect("rounded pdf");
+    assert_ne!(sq_pdf, rnd_pdf, "rounded table PDF must differ from square table PDF");
+    let rnd_text = String::from_utf8_lossy(&rnd_pdf);
+    assert!(rnd_text.contains(" c\n"), "rounded table PDF must emit cubic curve operators for corner arcs");
+    assert!(rnd_text.contains("W n\n") || rnd_text.contains("W\nn\n") || rnd_text.contains(" W "), "rounded table PDF must emit clip path");
+}

@@ -164,6 +164,14 @@ impl Exporter<'_> {
                 }
                 s.pop();
             }
+            Draw::RoundedClip { rect, radii, items } => {
+                let Some(clip) = crate::paint::rounded_rect_path(rect, *radii) else { return };
+                s.push_clip_path(&clip, &FillRule::NonZero);
+                for it in items {
+                    self.draw(s, it);
+                }
+                s.pop();
+            }
             Draw::Turned { x, y, turn, items } => {
                 if !ok(*x) || !ok(*y) {
                     return;

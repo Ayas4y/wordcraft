@@ -75,6 +75,17 @@ pub(super) fn page_content_key(page: &Page) -> u64 {
                     (rect.x.to_bits(), rect.y.to_bits(), rect.w.to_bits(), rect.h.to_bits()).hash(&mut h);
                     let _ = write!(HashFmt(&mut h), "{spin:?}|{items:?}");
                 }
+                Placed::RoundedClip { rect, radii, items } => {
+                    (rect.x.to_bits(), rect.y.to_bits(), rect.w.to_bits(), rect.h.to_bits()).hash(&mut h);
+                    for r in radii {
+                        r.to_bits().hash(&mut h);
+                    }
+                    let _ = write!(HashFmt(&mut h), "{items:?}");
+                }
+                Placed::StrokePath { segs, width, color, dash, cap } => {
+                    (width.to_bits(), color.0, color.1, color.2).hash(&mut h);
+                    let _ = write!(HashFmt(&mut h), "{segs:?}|{dash:?}|{cap:?}");
+                }
                 Placed::Cell { .. } | Placed::Object { .. } => {}
             }
         }

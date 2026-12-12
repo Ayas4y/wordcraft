@@ -175,11 +175,13 @@ fn extent(items: &[Placed]) -> f32 {
                 y + last.top + last.height - first.top
             }
             Placed::Rule { y0, y1, .. } => y0.max(*y1),
+            Placed::StrokePath { segs, .. } => crate::placed::segs_bounds(segs).bottom(),
             Placed::Fill { rect, .. }
             | Placed::Image { rect, .. }
             | Placed::Shape { rect, .. }
             | Placed::Graphic { rect, .. }
             | Placed::Clip { rect, .. }
+            | Placed::RoundedClip { rect, .. }
             | Placed::Cell { rect, .. }
             | Placed::Object { rect, .. } => rect.bottom(),
         };
@@ -379,10 +381,12 @@ fn from_y(items: Vec<Placed>, top: f32) -> Vec<Placed> {
                 out.push(Placed::Fill { rect: Rect::new(rect.x, y0, rect.w, rect.bottom() - y0), color });
             }
             Placed::Rule { y0, y1, .. } if y0.max(y1) >= lim => out.push(it),
+            Placed::StrokePath { ref segs, .. } if crate::placed::segs_bounds(segs).bottom() >= lim => out.push(it),
             Placed::Image { rect, .. }
             | Placed::Shape { rect, .. }
             | Placed::Graphic { rect, .. }
             | Placed::Clip { rect, .. }
+            | Placed::RoundedClip { rect, .. }
             | Placed::Cell { rect, .. }
             | Placed::Object { rect, .. }
                 if rect.y >= lim =>

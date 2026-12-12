@@ -31,8 +31,8 @@ pub use para_props::{
     TextAlignment, TextFrame,
 };
 pub use table_props::{
-    CellPicture, CellProps, HeightRule, PictureRepeat, RowProps, TableFloat, TableLook, TableProps, TextDirection, TextVert, VAlign, VMerge,
-    anchor_ooxml, valign_from_anchor,
+    CellPicture, CellProps, CornerRadius, HeightRule, PictureRepeat, RowProps, TableFloat, TableLook, TableProps, TextDirection, TextVert, VAlign,
+    VMerge, anchor_ooxml, valign_from_anchor,
 };
 
 #[cfg(test)]
@@ -199,5 +199,50 @@ mod tests {
         let changed = p.clone().overlaid(&CharProps { font: Some("Times New Roman".into()), ..Default::default() });
         assert_eq!(changed.sym_font.as_deref(), Some("Wingdings"));
         assert_eq!(p.cleared().sym_font.as_deref(), Some("Wingdings"));
+    }
+
+    #[test]
+    fn corner_radius_effective_clamping_scaling_nonfinite_and_rtl() {
+        // Rows don't limit a corner: only an edge too short for its two corners scales all four.
+        let big = CornerRadius::uniform(50.0);
+        assert_eq!(big.effective(false, 200.0, 120.0), [50.0; 4], "fits the table: as requested");
+        let r_by_width = big.effective(false, 40.0, 120.0);
+        assert!(r_by_width.iter().all(|&v| (v - 20.0).abs() < 1e-4), "{r_by_width:?}");
+
+        // Proportional CSS scaling when an edge's two corners sum to more than the edge length.
+        let asym = CornerRadius { top_start: 12.0, top_end: 6.0, bottom_end: 0.0, bottom_start: 12.0 };
+        let scaled = asym.effective(false, 100.0, 15.0);
+        assert!(scaled[0] + scaled[3] <= 15.0 + 1e-4, "left edge fits: {scaled:?}");
+        assert!(scaled[0] > scaled[1] && scaled[1] > 0.0 && scaled[2] == 0.0, "ratios preserved: {scaled:?}");
+        assert!((scaled[0] / scaled[1] - 2.0).abs() < 1e-4, "uniform scale factor: {scaled:?}");
+
+        // Non-finite and negative values become zero; invalid dimensions yield all zero.
+        let bad = CornerRadius { top_start: f32::NAN, top_end: f32::INFINITY, bottom_end: -5.0, bottom_start: 4.0 };
+        let cleaned = bad.effective(false, 100.0, 100.0);
+        assert_eq!(cleaned, [0.0, 0.0, 0.0, 4.0]);
+        assert_eq!(CornerRadius::uniform(8.0).effective(false, f32::NAN, 40.0), [0.0; 4]);
+        assert_eq!(CornerRadius::uniform(8.0).effective(false, 100.0, 0.0), [0.0; 4]);
+
+        // RTL mirroring: start maps to right, end maps to left.
+        let logical = CornerRadius { top_start: 10.0, top_end: 4.0, bottom_end: 2.0, bottom_start: 8.0 };
+        let ltr = logical.effective(false, 200.0, 100.0);
+        let rtl = logical.effective(true, 200.0, 100.0);
+        assert_eq!(ltr, [10.0, 4.0, 2.0, 8.0]);
+        assert_eq!(rtl, [4.0, 10.0, 8.0, 2.0]);
+    }
+
+    #[test]
+    fn table_props_corner_radius_json_round_trip() {
+        let plain = TableProps::default();
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("cornerRadius"), "None is skipped: {plain_json}");
+
+        let cr = CornerRadius { top_start: 8.0, top_end: 4.0, bottom_end: 6.0, bottom_start: 2.0 };
+        let rounded = TableProps { corner_radius: Some(cr), ..Default::default() };
+        let json = serde_json::to_string(&rounded).unwrap();
+        assert!(json.contains("\"cornerRadius\""), "{json}");
+        assert!(json.contains("\"topStart\"") && json.contains("\"bottomEnd\""), "{json}");
+        let back: TableProps = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.corner_radius, Some(cr));
     }
 }

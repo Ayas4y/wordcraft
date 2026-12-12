@@ -117,6 +117,7 @@ fn new_ctx<'a>(
         table_keys: Vec::new(),
         fitted: HashMap::new(),
         header_tables: HashMap::new(),
+        table_radii: HashMap::new(),
         footer_wraps: HashMap::new(),
         pin: None,
         floats_above: HashMap::new(),
@@ -645,7 +646,8 @@ pub(crate) fn layout_pass(
         return Pass::Again(found);
     }
     evict_unused(ctx.cache);
-    let mut lay = DocLayout { index: index_lines(&pages), pages, ms: 0.0, text_boxes: 0 };
+    let table_radii = std::mem::take(&mut ctx.table_radii);
+    let mut lay = DocLayout { index: index_lines(&pages), pages, ms: 0.0, text_boxes: 0, table_radii };
     if opts.comment_balloons && !mode.web {
         balloons::add(&mut ctx, &mut lay);
     }

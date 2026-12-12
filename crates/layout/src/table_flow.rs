@@ -240,18 +240,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
         }
     }
     let repeated_height: f32 = header_rows.iter().filter_map(|i| tl.rows.get(*i)).map(|r| r.height).sum();
-    let place = |pb: &mut PageBuilder, row: &table::RowLayout| {
-        let (x, y) = (pb.col_x() + tl.x, pb.y);
-        if let Some(pg) = pb.page() {
-            for it in &row.items {
-                let mut it = it.clone();
-                it.translate(x, y);
-                pg.items.push(it);
-            }
-        }
-        pb.y += row.height;
-        pb.content_bottom = pb.content_bottom.max(pb.y);
-    };
+    let mut frag = FragmentBuf::new(&tl);
     // Measured in Word: an at-least row's minimum height is reserved, not split. Where less room
     // than that is left on a page that already holds something, the row starts the next page
     // whole; a row taller than a page then splits from the top of that page.
@@ -341,7 +330,7 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
             };
             match split {
                 Some((a, b)) => {
-                    place(pb, &a);
+                    frag.push(pb, tl.x, &a);
                     table_notes(ctx, pb, &a.items);
                     rest = Some(b);
                 }
@@ -350,23 +339,83 @@ pub(crate) fn place_table(ctx: &mut Ctx, pb: &mut PageBuilder, t: &wordcraft_doc
                 None if pb.at_top() || fresh => break,
                 None => {}
             }
+            frag.flush(pb, false);
             pb.advance(block, body_top);
             // Repeat header rows, up to the layout's cap.
             if ri >= header_rows.len() && ctx.header_repeats.saturating_add(header_cost) <= header_cap {
                 ctx.header_repeats = ctx.header_repeats.saturating_add(header_cost);
                 for h in header_rows.iter().filter_map(|hr| tl.rows.get(*hr)) {
-                    place(pb, h);
+                    frag.push(pb, tl.x, h);
                 }
             }
             fresh = true;
         }
         let last = rest.as_ref().or(aligned.as_ref()).unwrap_or(row);
-        place(pb, last);
+        frag.push(pb, tl.x, last);
         table_notes(ctx, pb, &last.items);
     }
+    frag.flush(pb, true);
     // Its own space below (ODT).
     if let Some(s) = t.props.space_after.filter(|s| s.is_finite() && *s > 0.0) {
         pb.y += s.min(MAX_TABLE_SPACE);
+    }
+}
+
+/// Buffers rows of one page/column fragment of a rounded table so its real outer corners can be
+/// rounded and its shading clipped once the fragment's full height is known. Square tables bypass
+/// buffering and emit straight onto the page.
+struct FragmentBuf {
+    radii: Option<[f32; 4]>,
+    width: f32,
+    origin: Option<(f32, f32)>,
+    rows: Vec<table::RowLayout>,
+    index: usize,
+}
+
+impl FragmentBuf {
+    fn new(tl: &table::TableLayout) -> Self {
+        Self { radii: tl.radii, width: tl.width, origin: None, rows: Vec::new(), index: 0 }
+    }
+
+    fn push(&mut self, pb: &mut PageBuilder, tx: f32, row: &table::RowLayout) {
+        let (x, y) = (pb.col_x() + tx, pb.y);
+        if self.radii.is_none() {
+            if let Some(pg) = pb.page() {
+                for it in &row.items {
+                    let mut it = it.clone();
+                    it.translate(x, y);
+                    pg.items.push(it);
+                }
+            }
+        } else {
+            if self.origin.is_none() {
+                self.origin = Some((x, y));
+            }
+            self.rows.push(row.clone());
+        }
+        pb.y += row.height;
+        pb.content_bottom = pb.content_bottom.max(pb.y);
+    }
+
+    fn flush(&mut self, pb: &mut PageBuilder, is_last: bool) {
+        if self.rows.is_empty() {
+            return;
+        }
+        if let (Some(origin), Some(pg)) = (self.origin.take(), pb.page()) {
+            crate::table_corners::emit_table_fragment(
+                crate::table_corners::TableFragment {
+                    rows: &self.rows,
+                    origin,
+                    width: self.width,
+                    radii: self.radii,
+                    has_top_corners: self.index == 0,
+                    has_bottom_corners: is_last,
+                },
+                &mut pg.items,
+            );
+        }
+        self.rows.clear();
+        self.index += 1;
     }
 }
 
@@ -413,15 +462,17 @@ fn place_floating_table(ctx: &mut Ctx, pb: &mut PageBuilder, tl: &table::TableLa
             continue;
         }
         if let Some(pg) = pb.page() {
-            let mut y = r.y;
-            for row in &tl.rows {
-                for it in &row.items {
-                    let mut it = it.clone();
-                    it.translate(r.x, y);
-                    pg.items.push(it);
-                }
-                y += row.height;
-            }
+            crate::table_corners::emit_table_fragment(
+                crate::table_corners::TableFragment {
+                    rows: &tl.rows,
+                    origin: (r.x, r.y),
+                    width: tl.width,
+                    radii: tl.radii,
+                    has_top_corners: true,
+                    has_bottom_corners: true,
+                },
+                &mut pg.items,
+            );
             pg.float_tables.push(Path::top(block));
         }
         let area = r.inset(-dl, -dt, -dr, -db);
@@ -460,7 +511,9 @@ fn placed_intersects(item: &Placed, rect: &Rect) -> bool {
         | Placed::Graphic { rect: bounds, .. }
         | Placed::Cell { rect: bounds, .. }
         | Placed::Object { rect: bounds, .. }
-        | Placed::Clip { rect: bounds, .. } => bounds.intersects(rect),
+        | Placed::Clip { rect: bounds, .. }
+        | Placed::RoundedClip { rect: bounds, .. } => bounds.intersects(rect),
+        Placed::StrokePath { segs, .. } => crate::placed::segs_bounds(segs).intersects(rect),
         Placed::Rule { x0, y0, x1, y1, .. } => Rect::new(x0.min(*x1), y0.min(*y1), (x1 - x0).abs(), (y1 - y0).abs()).intersects(rect),
     }
 }

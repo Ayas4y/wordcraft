@@ -9220,6 +9220,7 @@ dependencies = [
  "image",
  "log",
  "proptest",
+ "quick-xml 0.41.0",
  "serde",
  "serde_json",
  "wordcraft-doc",

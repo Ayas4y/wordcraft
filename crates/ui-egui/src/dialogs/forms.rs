@@ -323,6 +323,8 @@ pub struct TableForm {
     pub cell_width: f32,
     /// `top`, `center` or `bottom`.
     pub valign: String,
+    /// The table's corner radii in points: top-start, top-end, bottom-end, bottom-start.
+    pub corners: [f32; 4],
     /// The interface unit the length fields show, set when the dialog opens; not part of the dialog's values.
     #[serde(skip)]
     unit: Option<wordcraft_geom::Unit>,
@@ -377,6 +379,10 @@ impl TableForm {
                 _ => "top",
             }
             .into(),
+            corners: t.props.corner_radius.map_or([0.0; 4], |r| {
+                let r = r.sanitized();
+                [r.top_start, r.top_end, r.bottom_end, r.bottom_start]
+            }),
             unit: Some(s.units()),
         })
     }
@@ -515,6 +521,14 @@ impl WordForm for TableProperties {
         Section::fixed(Label::from(tl!("Column").to_string())).id_salt("column").show(ui, |ui, _| {
             length(ui, "columnWidth", tl!("Width").to_string(), &mut f.column_width, wide, kind, true);
         });
+        Section::fixed(Label::from(tl!("Corners").to_string())).id_salt("corners").show(ui, |ui, _| {
+            // Named by reading direction, so a right-to-left table mirrors them.
+            let names =
+                [("topStart", tl!("Top start")), ("topEnd", tl!("Top end")), ("bottomEnd", tl!("Bottom end")), ("bottomStart", tl!("Bottom start"))];
+            for ((id, label), value) in names.into_iter().zip(f.corners.iter_mut()) {
+                length(ui, id, label.to_string(), value, (0.0, 1584.0), kind, true);
+            }
+        });
         Section::fixed(Label::from(tl!("Cell").to_string())).id_salt("cell").show(ui, |ui, _| {
             flag(ui, "cellWidthOn", tl!("Preferred width").to_string(), &mut f.cell_width_on, true);
             length(ui, "cellWidth", tl!("Width").to_string(), &mut f.cell_width, wide, kind, f.cell_width_on);
@@ -531,6 +545,11 @@ impl WordForm for TableProperties {
 
     fn commands(&self) -> Vec<(String, Value)> {
         let changes = self.form.changes(&self.basis);
-        if changes.as_object().is_some_and(|m| m.is_empty()) { Vec::new() } else { vec![("table.properties".to_string(), changes)] }
+        let mut out = if changes.as_object().is_some_and(|m| m.is_empty()) { Vec::new() } else { vec![("table.properties".to_string(), changes)] };
+        let [ts, te, be, bs] = self.form.corners;
+        if self.form.corners.iter().zip(self.basis.corners).any(|(a, b)| (a - b).abs() > 1e-4) {
+            out.push(("table.cornerRadius".to_string(), json!({"topStart": ts, "topEnd": te, "bottomEnd": be, "bottomStart": bs})));
+        }
+        out
     }
 }

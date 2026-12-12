@@ -397,6 +397,10 @@ fn blend_backgrounds(items: &[Draw], p: wordcraft_geom::Point, opts: &RenderOpti
                 blend_backgrounds(items, p, opts, bg, depth + 1);
                 continue;
             }
+            Draw::RoundedClip { rect, radii, items } if wordcraft_layout::display::rounded_rect_contains(*rect, *radii, p) => {
+                blend_backgrounds(items, p, opts, bg, depth + 1);
+                continue;
+            }
             Draw::Figure { draws, .. } => {
                 blend_backgrounds(draws, p, opts, bg, depth + 1);
                 continue;
@@ -632,6 +636,19 @@ fn draw(ctx: &mut RenderContext, doc: &Document, it: &Draw, view: Affine, visibl
             }
             ctx.set_transform(view);
             ctx.push_clip_layer(&r.to_path(0.1));
+            let local = r.intersect(*visible);
+            for it in items {
+                draw(ctx, doc, it, view, &local, opts);
+            }
+            ctx.pop_layer();
+        }
+        Draw::RoundedClip { rect, radii, items } => {
+            let r = kurbo_rect(rect);
+            if !r.is_finite() || !r.overlaps(*visible) {
+                return;
+            }
+            ctx.set_transform(view);
+            ctx.push_clip_layer(&wordcraft_layout::display::rounded_rect_path(*rect, *radii));
             let local = r.intersect(*visible);
             for it in items {
                 draw(ctx, doc, it, view, &local, opts);

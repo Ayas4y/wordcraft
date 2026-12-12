@@ -76,6 +76,21 @@ pub enum Placed {
         spin: Spin,
         items: Vec<Placed>,
     },
+    /// `items` clipped to `rect` with physical corner radii `[top_left, top_right, bottom_right, bottom_left]`
+    /// (a rounded table fragment's shading, cell background pictures and inner gridlines).
+    RoundedClip {
+        rect: Rect,
+        radii: [f32; 4],
+        items: Vec<Placed>,
+    },
+    /// A stroked vector path (a rounded table's outer border, drawn along the border centreline).
+    StrokePath {
+        segs: Vec<wordcraft_doc::graphic::PathSeg>,
+        width: f32,
+        color: Rgb,
+        dash: Vec<f32>,
+        cap: wordcraft_doc::connector::LineCap,
+    },
     /// A table cell's area (for hit testing and cell selection). A vertically merged cell is
     /// one `Cell` as tall as all its rows; its continuation rows get a `covered` `Cell` (their
     /// own row's height) so the rows keep a box each, but it isn't a cell of its own on screen.
@@ -133,12 +148,15 @@ impl Placed {
                 origin.x += dx;
                 origin.y += dy;
             }
-            Placed::Clip { rect, items, .. } => {
+            Placed::Clip { rect, items, .. } | Placed::RoundedClip { rect, items, .. } => {
                 rect.x += dx;
                 rect.y += dy;
                 for it in items {
                     it.translate(dx, dy);
                 }
+            }
+            Placed::StrokePath { segs, .. } => {
+                translate_segs(segs, dx, dy);
             }
             Placed::Rule { x0, y0, x1, y1, .. } => {
                 *x0 += dx;
@@ -176,8 +194,13 @@ impl Placed {
             | Placed::Shape { rect, .. }
             | Placed::Graphic { rect, .. }
             | Placed::Clip { rect, .. }
+            | Placed::RoundedClip { rect, .. }
             | Placed::Cell { rect, .. }
             | Placed::Object { rect, .. } => (rect.y, rect.y + rect.h),
+            Placed::StrokePath { segs, .. } => {
+                let b = segs_bounds(segs);
+                (b.y, b.y + b.h)
+            }
             Placed::Rule { y0, y1, .. } => (y0.min(*y1), y0.max(*y1)),
         }
     }
@@ -220,12 +243,90 @@ impl Placed {
                     it.turn(turn, x, y);
                 }
             }
+            Placed::RoundedClip { rect, radii, items } => {
+                *rect = turn_rect(turn, x, y, *rect);
+                *radii = match turn {
+                    TextDirection::Horizontal => *radii,
+                    TextDirection::Down => [radii[3], radii[0], radii[1], radii[2]],
+                    TextDirection::Up => [radii[1], radii[2], radii[3], radii[0]],
+                };
+                for it in items {
+                    it.turn(turn, x, y);
+                }
+            }
+            Placed::StrokePath { segs, .. } => {
+                turn_segs(segs, turn, x, y);
+            }
             Placed::Rule { x0, y0, x1, y1, .. } => {
                 (*x0, *y0) = turn_point(turn, x, y, *x0, *y0);
                 (*x1, *y1) = turn_point(turn, x, y, *x1, *y1);
             }
         }
     }
+}
+
+pub(crate) fn translate_segs(segs: &mut [wordcraft_doc::graphic::PathSeg], dx: f32, dy: f32) {
+    use wordcraft_doc::graphic::PathSeg;
+    for seg in segs {
+        match seg {
+            PathSeg::Move(x, y) | PathSeg::Line(x, y) => {
+                *x += dx;
+                *y += dy;
+            }
+            PathSeg::Cubic(x1, y1, x2, y2, x, y) => {
+                *x1 += dx;
+                *y1 += dy;
+                *x2 += dx;
+                *y2 += dy;
+                *x += dx;
+                *y += dy;
+            }
+            PathSeg::Close => {}
+        }
+    }
+}
+
+fn turn_segs(segs: &mut [wordcraft_doc::graphic::PathSeg], turn: TextDirection, ox: f32, oy: f32) {
+    use wordcraft_doc::graphic::PathSeg;
+    for seg in segs {
+        match seg {
+            PathSeg::Move(x, y) | PathSeg::Line(x, y) => {
+                (*x, *y) = turn_point(turn, ox, oy, *x, *y);
+            }
+            PathSeg::Cubic(x1, y1, x2, y2, x, y) => {
+                (*x1, *y1) = turn_point(turn, ox, oy, *x1, *y1);
+                (*x2, *y2) = turn_point(turn, ox, oy, *x2, *y2);
+                (*x, *y) = turn_point(turn, ox, oy, *x, *y);
+            }
+            PathSeg::Close => {}
+        }
+    }
+}
+
+/// Axis-aligned bounding rectangle of `segs` (empty at origin when `segs` has no coordinates).
+pub(crate) fn segs_bounds(segs: &[wordcraft_doc::graphic::PathSeg]) -> Rect {
+    use wordcraft_doc::graphic::PathSeg;
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut pt = |x: f32, y: f32| {
+        if x.is_finite() && y.is_finite() {
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+    };
+    for seg in segs {
+        match *seg {
+            PathSeg::Move(x, y) | PathSeg::Line(x, y) => pt(x, y),
+            PathSeg::Cubic(a, b, c, d, e, f) => {
+                pt(a, b);
+                pt(c, d);
+                pt(e, f);
+            }
+            PathSeg::Close => {}
+        }
+    }
+    if x0.is_finite() { Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)) } else { Rect::new(0.0, 0.0, 0.0, 0.0) }
 }
 
 /// Where point (`u`, `v`) of a frame turned `turn` lands on the page, the frame's origin being

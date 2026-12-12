@@ -903,6 +903,16 @@ impl WordApp {
                 }
                 json!({"caretAnimation": self.ui.caret_animation})
             }
+            "ui.tableCornersLinked" => {
+                // Table Design › Borders › Corner Radius: `value` true links the four corner
+                // fields (editing one sets all), false unlinks them; no value toggles it.
+                match p.get("value") {
+                    None => self.ui.table_corners_unlinked = !self.ui.table_corners_unlinked,
+                    Some(Value::Bool(on)) => self.ui.table_corners_unlinked = !*on,
+                    Some(_) => return Some(Err("`value` must be true or false".into())),
+                }
+                json!({"linked": !self.ui.table_corners_unlinked})
+            }
             "ui.alignmentGuides" => {
                 // File › Options › Advanced › Editing: `value` true or false turns snapping to
                 // alignment guides while moving pictures and shapes on or off; no value reads it.

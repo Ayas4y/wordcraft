@@ -80,6 +80,15 @@ pub(crate) fn rect_path(r: &Rect) -> Option<Path> {
     pb.finish()
 }
 
+pub(crate) fn rounded_rect_path(r: &Rect, radii: [f32; 4]) -> Option<Path> {
+    if !(ok(r.x) && ok(r.y) && ok(r.w) && ok(r.h)) || r.w <= 0.0 || r.h <= 0.0 {
+        return None;
+    }
+    let mut pb = PathBuilder::new();
+    append_path(&mut pb, &wordcraft_layout::display::rounded_rect_path(*r, radii));
+    pb.finish()
+}
+
 /// `r` grown by `g` points on every side and moved by (`dx`, `dy`).
 pub(crate) fn grown(r: &Rect, g: f32, dx: f32, dy: f32) -> Rect {
     Rect { x: r.x - g + dx, y: r.y - g + dy, w: r.w + 2.0 * g, h: r.h + 2.0 * g }

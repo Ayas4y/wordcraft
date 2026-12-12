@@ -270,6 +270,7 @@ impl WordApp {
             recent_count: _,
             mini_toolbar: _,
             alignment_guides: _,
+            table_corners_unlinked: _,
             start_screen: _,
             print_backgrounds: _,
             update_fields_before_print: _,

@@ -31,6 +31,7 @@ pub mod outline;
 pub mod para;
 pub mod styleref;
 mod table;
+mod table_corners;
 mod textbox;
 mod vertical;
 pub mod wordart;
@@ -340,6 +341,10 @@ pub struct DocLayout {
     pub ms: f64,
     /// Text box stories laid out (each time a box's text was).
     pub text_boxes: usize,
+    /// Each rounded table's corner radii as drawn, `[top_left, top_right, bottom_right,
+    /// bottom_left]` points, by story and table path: the requested radii limited by the table's
+    /// laid-out size, for exports that can't lay the table out themselves.
+    pub table_radii: HashMap<(StoryRef, Vec<u32>), [f32; 4]>,
 }
 
 /// Lay out the whole document.

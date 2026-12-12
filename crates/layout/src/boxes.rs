@@ -172,15 +172,18 @@ fn layout_table_block(input: TableBlockContext<'_, '_, '_>) -> bool {
         }
         None => (layout.x, below(exclusions, *y, layout.x, layout.x + layout.width)),
     };
-    let mut row_y = ty;
-    for row in &layout.rows {
-        for item in &row.items {
-            let mut item = item.clone();
-            item.translate(tx, row_y);
-            items.push(item);
-        }
-        row_y += row.height;
-    }
+    let row_y = ty + layout.rows.iter().map(|r| r.height).sum::<f32>();
+    crate::table_corners::emit_table_fragment(
+        crate::table_corners::TableFragment {
+            rows: &layout.rows,
+            origin: (tx, ty),
+            width: layout.width,
+            radii: layout.radii,
+            has_top_corners: true,
+            has_bottom_corners: true,
+        },
+        items,
+    );
     if t.props.float.is_none() {
         *y = row_y;
         *previous_after = 0.0;
@@ -656,10 +659,14 @@ pub(crate) fn fit_box(items: Vec<Placed>, height: f32) -> Vec<Placed> {
             | Placed::Shape { rect, .. }
             | Placed::Graphic { rect, .. }
             | Placed::Clip { rect, .. }
+            | Placed::RoundedClip { rect, .. }
             | Placed::Cell { rect, .. }
             | Placed::Object { rect, .. }
                 if rect.y < limit =>
             {
+                out.push(it);
+            }
+            Placed::StrokePath { ref segs, .. } if crate::placed::segs_bounds(segs).y < limit => {
                 out.push(it);
             }
             _ => {}

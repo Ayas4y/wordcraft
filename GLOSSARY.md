@@ -79,3 +79,12 @@ The question "Save changes?" asked when the last document window showing a docum
 changes is about to close. It belongs to that window and appears there; while it is up, the other
 windows wait.
 _Avoid_: Close guard, save dialog, unsaved-changes dialog
+
+## Tables
+
+**Table corner radius**:
+How far each of a table's four outer corners is rounded, set on the table itself: one value for
+all corners or one per corner. Corners are named by reading direction (top-start, top-end,
+bottom-end, bottom-start), so a right-to-left table mirrors them. Only the table's outer frame is
+rounded; corners between cells stay square.
+_Avoid_: Rounded borders, border radius, rounded table (in the interface)

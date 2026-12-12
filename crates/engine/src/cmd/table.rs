@@ -34,6 +34,39 @@ pub(super) use structure::{col, row};
 use structure::{del_col, del_row, del_table, merge, split, split_table};
 pub(super) use structure::{delete_table_at, selected_table};
 
+/// The largest corner radius accepted, in points (22 inches, Word's largest page).
+const MAX_CORNER_RADIUS: f32 = 1584.0;
+
+/// Table Design › Borders › Corner Radius: round the caret table's outer corners. `radius` sets all
+/// four; a named corner overrides it, and corners not given keep their radius.
+fn corner_radius(s: &mut Session, v: &Value) -> CmdResult {
+    let get = |k: &str| -> Result<Option<f32>, CmdError> {
+        match p::f32(v, k) {
+            None if v.get(k).is_some_and(|x| !x.is_null()) => Err(CmdError::Params(format!("`{k}` must be a number of points"))),
+            None => Ok(None),
+            Some(r) if r.is_finite() && (0.0..=MAX_CORNER_RADIUS).contains(&r) => Ok(Some(r)),
+            Some(r) => Err(CmdError::Params(format!("`{k}` must be from 0 to {MAX_CORNER_RADIUS} pt, not {r}"))),
+        }
+    };
+    let all = get("radius")?;
+    let corners = [get("topStart")?, get("topEnd")?, get("bottomEnd")?, get("bottomStart")?];
+    if all.is_none() && corners.iter().all(Option::is_none) {
+        return Err(CmdError::Params("give `radius` or a corner (`topStart`, `topEnd`, `bottomEnd`, `bottomStart`)".into()));
+    }
+    with_table(s, |t| {
+        let old = t.props.corner_radius.unwrap_or(wordcraft_doc::props::CornerRadius::ZERO);
+        let pick = |given: Option<f32>, cur: f32| given.or(all).unwrap_or(cur);
+        let r = wordcraft_doc::props::CornerRadius {
+            top_start: pick(corners[0], old.top_start),
+            top_end: pick(corners[1], old.top_end),
+            bottom_end: pick(corners[2], old.bottom_end),
+            bottom_start: pick(corners[3], old.bottom_start),
+        };
+        // Square everywhere is no radius, so the table saves exactly as before.
+        t.props.corner_radius = (!r.is_zero()).then_some(r);
+    })
+}
+
 fn in_table(s: &Session) -> Option<&'static str> {
     if s.sel.focus.path.cell().is_some() { None } else { Some("the cursor isn't in a table") }
 }
@@ -98,6 +131,9 @@ pub fn specs() -> Vec<CommandSpec> {
         .params(r#"{"color": "RRGGBB" | null}"#)),
         t(CommandSpec::new("table.borders", "Borders", "Table Design › Borders", borders)
             .params(r#"{"kind": "all|outside|inside|none|top|bottom|left|right", "width"?: pt, "color"?: "RRGGBB"}"#)),
+        t(CommandSpec::new("table.cornerRadius", "Corner Radius", "Table Design › Borders", corner_radius).params(
+            r#"{"radius"?: pt (all four corners), "topStart"?: pt, "topEnd"?: pt, "bottomEnd"?: pt, "bottomStart"?: pt} (0 everywhere: square corners)"#,
+        )),
         t(CommandSpec::new("table.cellAlign", "Alignment", "Table Layout › Alignment", |s, v| {
             let (h, va) = match p::str(v, "value").unwrap_or("topLeft") {
                 "topLeft" => (Align::Left, VAlign::Top),

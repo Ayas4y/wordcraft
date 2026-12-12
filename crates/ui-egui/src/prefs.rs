@@ -142,6 +142,9 @@ pub struct Prefs {
     /// File › Options › Advanced › Editing: moving a picture or shape snaps it to alignment
     /// guides (on by default; Alt moves freely).
     pub alignment_guides: bool,
+    /// Table Design › Borders › Corner Radius: editing one corner sets only that corner, not all
+    /// four (`ui.tableCornersLinked`).
+    pub table_corners_unlinked: bool,
     /// File › Options › General: start on File › Home (Blank document, templates, Recent) when
     /// the app opens without a document (#766); on, as in Word. See [`crate::WordApp::start_screen`].
     pub start_screen: bool,
@@ -219,6 +222,7 @@ impl Default for Prefs {
             recent_count: 12,
             mini_toolbar: true,
             alignment_guides: true,
+            table_corners_unlinked: false,
             start_screen: true,
             print_backgrounds: false,
             update_fields_before_print: false,

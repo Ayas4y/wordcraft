@@ -1571,3 +1571,36 @@ fn picture_and_shape_size_fields_show_unit_hints() {
         assert!(h.query_by_label_contains(expected).is_some(), "{tab} W: hover tooltip shows unit hint");
     }
 }
+
+fn first_table_corners(app: &WordApp) -> wordcraft_doc::props::CornerRadius {
+    app.session.doc.body.iter().find_map(|b| b.as_table()).unwrap().props.corner_radius.unwrap_or_default()
+}
+
+/// Table Design › Borders › Corner Radius: each field sits where its corner is on the page, so a
+/// right-to-left table's start corners are on the right.
+#[test]
+fn table_corner_fields_sit_where_their_corners_are() {
+    for (rtl, start_on_left) in [(false, true), (true, false)] {
+        let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+        app.run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+        app.run("table.rtl", json!({"value": rtl})).unwrap();
+        app.run("table.cornerRadius", json!({"radius": 4.0})).unwrap();
+        let h = tab_harness(app, "Table Design");
+        let (start, end) = (named_rect(&h, "Top start corner radius"), named_rect(&h, "Top end corner radius"));
+        assert_eq!(start.center().x < end.center().x, start_on_left, "rtl {rtl}: start {start:?}, end {end:?}");
+    }
+}
+
+/// Corners of different sizes show unlinked; linking them makes all four the top start corner's.
+#[test]
+fn linking_unequal_table_corners_makes_them_equal() {
+    let mut app = WordApp::new(Session::new(wordcraft_doc::Document::new()), crate::Services::default());
+    app.run("insert.table", json!({"rows": 2, "cols": 2})).unwrap();
+    app.run("table.cornerRadius", json!({"topStart": 3.0, "topEnd": 1.0, "bottomEnd": 1.5, "bottomStart": 2.0})).unwrap();
+    assert!(!app.ui.table_corners_unlinked, "the preference starts linked");
+    let mut h = tab_harness(app, "Table Design");
+    click_button(&mut h, "Link corner radii");
+    let r = first_table_corners(h.state());
+    assert_eq!([r.top_start, r.top_end, r.bottom_end, r.bottom_start], [3.0; 4]);
+    assert!(!h.state().ui.table_corners_unlinked, "and they stay linked");
+}
